@@ -80,33 +80,35 @@
 <header class="chapter-head">
   <div class="kicker">Part II · Chapter 5</div>
   <h1>Attention</h1>
-  <p class="lede">Attention is the one place in a transformer where tokens exchange information. This chapter builds it from a soft hash-table lookup up to the exact tensor math, the way position is encoded with rotations, the variants that real models ship (GQA, MLA, sliding windows), and what it costs in FLOPs and bytes.</p>
+  <p class="lede">Attention is how the words in a sentence share information inside the model. It is one of the most important ideas in this book. We will build it up slowly, starting from something you already know: looking up a key in a dictionary.</p>
 </header>
 
 <div class="tldr">
-  <div class="tldr-title">In this chapter</div>
+  <div class="tldr-title">What you will learn</div>
   <ul>
-    <li>Why a model made only of per-token layers cannot predict <span class="tok">␣mat</span>, and why attention fixes that.</li>
-    <li>Queries, keys and values as a differentiable dictionary lookup, with every tensor shape for Llama 3.1 8B.</li>
-    <li>A step-by-step walk through one head on “The cat sat on the”: scores, causal mask, softmax, weighted sum.</li>
-    <li>Multi-head attention, what individual heads learn (previous-token heads, induction heads, sinks), and a playground to explore them.</li>
-    <li>Position: why attention is blind to order, how RoPE rotates vectors, and how Llama 3.1 and YaRN stretch an 8K model to 128K.</li>
-    <li>The n² cost at prefill, the one-row cost at decode, and why decode attention is memory-bound.</li>
-    <li>How MHA, MQA, GQA and MLA differ in which heads share keys and values; sliding windows, sinks, sparse attention, and the linear-time alternatives.</li>
-    <li><strong>Build it:</strong> write your own GQA + RoPE attention layer, swap it into a real Llama until the logits match, then use it to find induction and sink heads, stretch a 2K-context model to 16K with five RoPE rules, and measure the n² and decode costs.</li>
+    <li>Why a model needs attention at all.</li>
+    <li>How queries, keys and values work, one small step at a time.</li>
+    <li>Why each token may only look backwards.</li>
+    <li>How the model knows the order of the words (RoPE).</li>
+    <li>Why long prompts get expensive, and the tricks real models use to make them cheaper.</li>
   </ul>
+  <p>Boxes marked “Go deeper” hold extra details. You can skip all of them and still follow the rest of the book.</p>
 </div>
 
 <section>
-<h2>Why tokens need to talk</h2>
+<h2 id="why-tokens-need-to-talk">Why tokens need to talk</h2>
 
-<p>After tokenization and the embedding lookup (<a href="03-tokens.html">Chapter 3</a>), our sentence is a matrix <var>X</var> with one row per token: 5 rows of <var>d</var> = 4,096 numbers for Llama 3.1 8B. Each row was looked up from a table using only its own token ID. The row for <span class="tok">␣the</span> at position 4 is the exact same vector as <span class="tok">␣the</span> anywhere else in any text.</p>
+<p>Take the text “The cat sat on the”. We want the model to guess the next word, <span class="tok">␣mat</span>.</p>
 
-<p>Now look at the other layers you met in <a href="04-neural-net-toolkit.html">Chapter 4</a>. RMSNorm normalizes each row by itself. The MLP applies the same function to each row by itself. A residual add combines a row with an update to that same row. In every one of these, output row <var>i</var> depends only on input row <var>i</var>. Stack a hundred of them and the final vector for <span class="tok">␣the</span> still knows nothing about <span class="tok">␣cat</span>, <span class="tok">␣sat</span> or <span class="tok">␣on</span>. Such a model could only learn statistics of the form “after <span class="tok">␣the</span>, what usually comes next?”. That is a bigram model (<a href="p6-before-transformers.html#p6-counting-n-gram-models">Primer&nbsp;6</a> builds such count-based models). It might guess <span class="tok">␣first</span> or <span class="tok">␣same</span>; it has no reason to prefer <span class="tok">␣mat</span>.</p>
+<p>After the embedding lookup (<a href="03-tokens.html">Chapter 3</a>), each token is a list of numbers, a vector. In Llama 3.1 8B that is 4,096 numbers per token. We stack them into a table called <var>X</var>, with one row per token.</p>
 
-<p>To predict <span class="tok">␣mat</span>, the vector at the last position must pull in information from earlier positions: there is a cat, it sat, it sat <em>on</em> something. <strong>Attention is the only layer in a transformer that moves information between positions.</strong> Everything else is a per-token map.</p>
+<p>There is a problem. Each row was looked up using only its own token. The row for <span class="tok">␣the</span> is the same in every text in the world. It knows nothing about the cat.</p>
 
-<aside class="callout intuition"><div class="callout-title">Systems analogy</div><p>Think of a transformer as a parallel program over <var>n</var> workers, one per token. The MLP and norms are embarrassingly parallel <em>map</em> steps: each worker transforms its own state. Attention is the <em>communication</em> step, where each worker reads from the others. A transformer block alternates the two: communicate, then compute, then communicate again. <a href="06-transformer.html">Chapter 6</a> shows the full block.</p></aside>
+<p>Do the layers from <a href="04-neural-net-toolkit.html">Chapter 4</a> help? No. The normalization, the MLP and the residual add all work on one row at a time. Stack a hundred of them, and the row for <span class="tok">␣the</span> still has no idea that <span class="tok">␣cat</span> or <span class="tok">␣sat</span> exist. The best such a model can do is learn which words usually follow “the”. It might guess <span class="tok">␣first</span> or <span class="tok">␣same</span>. It has no reason to prefer <span class="tok">␣mat</span>. (<a href="p6-before-transformers.html#p6-counting-n-gram-models">Primer&nbsp;6</a> builds a model like this, called a bigram model.)</p>
+
+<p>To guess <span class="tok">␣mat</span>, the last token needs facts from earlier tokens: there is a cat, it sat, and it sat <em>on</em> something. <strong>Attention is the only layer in a transformer that moves information from one token to another.</strong></p>
+
+<aside class="callout intuition"><div class="callout-title">Think of it like this</div><p>Imagine a team where each person holds one word. In most layers, everyone works alone at their desk. In an attention layer, everyone reads the notes of the people who came before them. A transformer repeats these two steps: read each other’s notes, then think alone. <a href="06-transformer.html">Chapter 6</a> shows the full loop.</p></aside>
 
 <figure>
 <svg viewBox="0 0 1000 420" role="img" aria-label="Left: with only per-token layers each column is isolated and the last token cannot know the context. Right: attention moves information from earlier tokens into the last token.">
@@ -169,26 +171,31 @@
     <text x="540" y="118" font-size="15" fill="#687084">the last position.</text>
   </g>
 </svg>
-<figcaption><span class="fig-label">Figure 5.1</span> — Left: with only per-token layers (norms, MLPs), the column for <span class="tok">␣the</span> never sees the other tokens. Right: an attention layer lets the last position read from earlier positions (moving dots). Only the last position’s flows are drawn; in reality every position reads from all positions before it.</figcaption>
+<figcaption><span class="fig-label">Figure 5.1</span> — Left: without attention, <span class="tok">␣the</span> never sees the other tokens. Right: with attention, the last token can read from the earlier ones (moving dots). In reality every token does this, not only the last.</figcaption>
 </figure>
-
-<aside class="callout key"><div class="callout-title">Key takeaway</div><p>Per-token layers transform information. Attention moves it between positions. Without attention, context cannot influence a prediction at all.</p></aside>
 </section>
 
 <section>
-<h2>The core idea: a soft hash-table lookup</h2>
+<h2 id="the-core-idea-a-soft-hash-table-lookup">The core idea: a soft hash-table lookup</h2>
 
-<p>How should the last token decide <em>which</em> earlier tokens to read from? The answer is a dictionary lookup, made soft.</p>
+<p>The last token needs to read from earlier tokens. But which ones? Attention answers this with a kind of dictionary lookup.</p>
 
-<p>In a normal hash table you call <code>get(key)</code>. The table finds the one stored key that exactly matches and returns its value. Attention does something similar, with three changes:</p>
+<p>A Python dictionary is a hash table. You ask for a key. If a stored key matches exactly, you get its value. Attention does something similar, with three things for every token:</p>
+
+<ul>
+<li><strong>Query</strong>: “this is what I am looking for.”</li>
+<li><strong>Key</strong>: “this is what I contain.”</li>
+<li><strong>Value</strong>: “this is what I give you if you pick me.”</li>
+</ul>
+
+<p>All three are vectors. There are two differences from a normal dictionary:</p>
 
 <ol>
-<li><strong>Every token is both a stored entry and a reader.</strong> Each token publishes a <strong>key</strong> (a vector that says “this is what I contain”) and a <strong>value</strong> (a vector that says “this is what I hand over if you pick me”). Each token also issues a <strong>query</strong> (a vector that says “this is what I am looking for”).</li>
-<li><strong>Matching is by similarity, not equality.</strong> The match score between a query <var>q</var> and a key <var>k</var> is their dot product <var>q</var>·<var>k</var>: large when they point the same way (<a href="04-neural-net-toolkit.html">Chapter 4</a> covers dot products).</li>
-<li><strong>No single winner.</strong> Instead of returning the best value, attention turns all scores into weights with softmax (positive, summing to 1) and returns the weighted average of all values.</li>
+<li><strong>A match can be partial.</strong> We compare a query with a key using a dot product (<a href="04-neural-net-toolkit.html">Chapter 4</a>). The score is large when they point the same way, and that counts as a good match.</li>
+<li><strong>There is no single winner.</strong> Softmax turns the scores into weights that add up to 1. The result is a mix of all the values. Better matches get a bigger share of the mix.</li>
 </ol>
 
-<p>Why soft? Because the model must be <em>trained</em>. A hard “pick the best key” is a step function: nudging a weight slightly does not change which key wins, so the gradient is zero almost everywhere and the model cannot learn which keys to prefer. A softmax-weighted average changes smoothly with every number, so gradients flow back into the queries, the keys and the values (<a href="08-pretraining.html">Chapter 8</a> covers gradients). A soft lookup can also gather from several tokens at once, which is often what is needed.</p>
+<p>For example, the last token might take 60% of its mix from <span class="tok">␣sat</span>, 30% from <span class="tok">␣on</span>, and a little from the rest.</p>
 
 <figure>
 <svg viewBox="0 0 1000 400" role="img" aria-label="Left: a hash table returns the single value whose key matches exactly. Right: attention compares a query vector with every key, turns scores into weights, and returns a weighted blend of all values.">
@@ -236,29 +243,34 @@
   <text x="800" y="330" text-anchor="middle" font-size="15" class="mono" fill="#1d2433">0.05v1 + 0.25v2 + 0.55v3 + 0.15v4</text>
   <text x="510" y="370" font-size="15" fill="#687084">Every key contributes, in proportion to its match (illustrative weights).</text>
 </svg>
-<figcaption><span class="fig-label">Figure 5.2</span> — A hash table returns one value for an exact key match. Attention scores the query against every key, converts the scores to weights with softmax, and returns a weighted blend of all values. Because the blend is smooth, it can be trained with gradients.</figcaption>
+<figcaption><span class="fig-label">Figure 5.2</span> — A hash table needs an exact match and returns one value. Attention scores every key and returns a weighted mix of all the values.</figcaption>
 </figure>
 
-<p>In a transformer, queries, keys and values all come from the same token vectors, through three learned matrices. That is why it is called <strong>self-attention</strong>: the sequence attends to itself. (The original 2017 translation model also had <em>cross-attention</em>, where queries come from one sequence and keys/values from another; decoder-only LLMs do not use it. History is in <a href="06-transformer.html">Chapter 6</a>.)</p>
+<p><strong>Why mix, instead of just taking the best match?</strong> Because the model has to learn. Training works out how a tiny change to each number would change the result. If we always took the single best match, a tiny change would almost always leave the same winner. The model would get no signal about which keys to prefer. A smooth mix changes a little with every tiny change, so it can be trained (<a href="08-pretraining.html">Chapter 8</a>). A mix can also collect facts from several tokens at once.</p>
 
-<aside class="callout warn"><div class="callout-title">Common misconception</div><p>“The key stores the word’s meaning and the query asks a question” is an analogy, not a spec. Nobody designs what keys and queries mean. The three matrices start random and training shapes them into whatever projections reduce prediction error. Some heads end up with crisp, human-readable jobs; many do not.</p></aside>
+<p>The queries, keys and values all come from the same tokens. The sequence looks at itself, so this is called <strong>self-attention</strong>.</p>
+
+<aside class="callout warn"><div class="callout-title">Common misconception</div><p>Nobody decides what a query or a key means. “What I am looking for” is only a helpful picture. The numbers start out random, and training shapes them into whatever helps the predictions. Some end up with a job a human can describe. Many do not.</p></aside>
+
+<details class="deep-dive"><summary>Go deeper: self-attention and cross-attention</summary>
+<p>The original 2017 transformer was built for translation. It also had <em>cross-attention</em>, where the queries come from one text and the keys and values come from another. The models in this book only continue one text, so they do not use it. <a href="06-transformer.html">Chapter 6</a> tells that story.</p>
+</details>
 </section>
 
 <section>
-<h2>One attention head, exactly</h2>
+<h2 id="one-attention-head-exactly">One attention head, exactly</h2>
 
-<p>Here is the full computation for one <strong>head</strong> (one independent copy of the attention mechanism; real layers run many in parallel, covered below). The input is the matrix <var>X</var> of <var>n</var> token vectors.</p>
+<p>One full copy of this mechanism is called a <strong>head</strong>. Here is what one head does, in five steps:</p>
 
-<div class="formula">
-  <var>Q</var> = <var>X W</var><sub>Q</sub>, &nbsp; <var>K</var> = <var>X W</var><sub>K</sub>, &nbsp; <var>V</var> = <var>X W</var><sub>V</sub>
-  <br>
-  <var>S</var> = <span class="frac"><span><var>Q K</var><sup>T</sup></span><span>&radic;<var>d</var><sub>h</sub></span></span> + <var>M</var>,
-  &nbsp;&nbsp; <var>A</var> = softmax<sub>row</sub>(<var>S</var>),
-  &nbsp;&nbsp; <var>O</var> = <var>A V</var>
-  <span class="where"><var>X</var> ∈ ℝ<sup><var>n</var>×<var>d</var></sup>: token vectors (one row per token). <var>W</var><sub>Q</sub>, <var>W</var><sub>K</sub>, <var>W</var><sub>V</sub> ∈ ℝ<sup><var>d</var>×<var>d</var><sub>h</sub></sup>: learned projection matrices; <var>d</var><sub>h</sub> is the head dimension. <var>Q</var>, <var>K</var>, <var>V</var> ∈ ℝ<sup><var>n</var>×<var>d</var><sub>h</sub></sup>: one query, key and value row per token. <var>S</var> ∈ ℝ<sup><var>n</var>×<var>n</var></sup>: scores; <var>S</var><sub><var>ij</var></sub> = <var>q</var><sub><var>i</var></sub>·<var>k</var><sub><var>j</var></sub>/√<var>d</var><sub>h</sub> says how much token <var>i</var> wants token <var>j</var>. <var>M</var>: the causal mask (0 where <var>j</var> ≤ <var>i</var>, −∞ where <var>j</var> &gt; <var>i</var>). <var>A</var>: attention weights, each row sums to 1. <var>O</var> ∈ ℝ<sup><var>n</var>×<var>d</var><sub>h</sub></sup>: output, row <var>i</var> = Σ<sub><var>j</var></sub> <var>A</var><sub><var>ij</var></sub> <var>v</var><sub><var>j</var></sub>.</span>
-</div>
+<ol>
+<li><strong>Project.</strong> Multiply the token table <var>X</var> by three learned matrices. This gives every token a query, a key and a value.</li>
+<li><strong>Score.</strong> Take the dot product of every query with every key. Divide by a fixed number to keep the scores small.</li>
+<li><strong>Mask.</strong> Block the scores that would let a token look at later tokens.</li>
+<li><strong>Softmax.</strong> Turn each row of scores into weights that add up to 1.</li>
+<li><strong>Mix.</strong> For each token, add up the values using those weights.</li>
+</ol>
 
-<p>For Llama 3.1 8B, <var>d</var> = 4,096 and <var>d</var><sub>h</sub> = 128, so each head’s <var>W</var><sub>Q</sub> is a 4,096 × 128 slice of a larger matrix. For our 5-token sentence, <var>Q</var>, <var>K</var>, <var>V</var> are 5 × 128 and the score matrix is 5 × 5. The stepper below runs the same computation with tiny, made-up numbers (<var>d</var><sub>h</sub> = 4) so you can check every value by hand.</p>
+<p>Step through it below. The numbers are small and made up, so you can check them by hand.</p>
 
 <figure class="stepper fig-head" data-steps="6" data-interval="3400">
 <!--GEN:stepper-->
@@ -470,35 +482,39 @@
 </svg>
 <!--/GEN:stepper-->
   <div class="step-captions">
-    <p data-step-only="1"><b>Step 1 · Input.</b> Five token vectors, one row each. So far every row is independent.</p>
-    <p data-step-only="2"><b>Step 2 · Project.</b> Multiply <var>X</var> by three learned matrices. Every token gets a query row (blue), a key (orange; drawn transposed as columns so the next matmul lines up) and a value row (green).</p>
-    <p data-step-only="3"><b>Step 3 · Score.</b> <var>S</var> = <var>QK</var><sup>T</sup>/√<var>d</var><sub>h</sub>. Cell (<var>i</var>, <var>j</var>) is the dot product of query row <var>i</var> with key column <var>j</var>, divided by √4 = 2. All 25 cells come out of one matrix multiply.</p>
-    <p data-step-only="4"><b>Step 4 · Mask.</b> The upper triangle would let a token look at tokens that come after it. Those cells are set to −∞.</p>
-    <p data-step-only="5"><b>Step 5 · Softmax.</b> Each row is turned into weights that sum to 1. Masked cells become exactly 0. Row <span class="tok">The</span> can only look at itself, so it gets 1.00.</p>
-    <p data-step-only="6"><b>Step 6 · Mix values.</b> The output for <span class="tok">␣the</span> is the weighted sum of the value rows, mostly <span class="tok">␣sat</span> and <span class="tok">␣on</span>. All five rows do this at once: <var>O</var> = <var>AV</var>.</p>
+    <p data-step-only="1"><b>Step 1 · Input.</b> Five tokens, one row each. So far no row knows about the others.</p>
+    <p data-step-only="2"><b>Step 2 · Project.</b> Multiply <var>X</var> by three learned matrices. Each token gets a query (blue), a key (orange, drawn as a column) and a value (green).</p>
+    <p data-step-only="3"><b>Step 3 · Score.</b> Each cell compares one query (row) with one key (column). It is their dot product, divided by √4 = 2, because each query and key has 4 numbers here. One matrix multiply fills all 25 cells.</p>
+    <p data-step-only="4"><b>Step 4 · Mask.</b> The cells above the diagonal would let a token look at later tokens. We set them to −∞.</p>
+    <p data-step-only="5"><b>Step 5 · Softmax.</b> Each row becomes weights that add up to 1. Blocked cells become exactly 0. <span class="tok">The</span> can only see itself, so its weight is 1.00.</p>
+    <p data-step-only="6"><b>Step 6 · Mix values.</b> The output for <span class="tok">␣the</span> is a mix of the values, mostly <span class="tok">␣sat</span> and <span class="tok">␣on</span>. All five rows are computed at the same time.</p>
   </div>
-  <figcaption><span class="fig-label">Figure 5.3</span> — One attention head, step by step. Numbers are illustrative and rounded to two decimals (d<sub>h</sub> = 4); in a trained model, which tokens a head prefers is learned, not designed. Use the arrows or dots to step.</figcaption>
+  <figcaption><span class="fig-label">Figure 5.3</span> — One attention head, step by step. The numbers are made up and rounded. In a real model, training decides which tokens a head prefers.</figcaption>
 </figure>
 
-<h3>Why divide by √d<sub>h</sub>?</h3>
+<p>Now the same five steps as math. Do not worry if it looks heavy. It says nothing new.</p>
 
-<p>A dot product of two <var>d</var><sub>h</sub>-dimensional vectors is a sum of <var>d</var><sub>h</sub> products. If the components are roughly independent with mean 0 and variance 1, the sum has variance <var>d</var><sub>h</sub> (<a href="p4-probability-and-information.html#p4-sqrt-n">Primer&nbsp;4</a> shows why variances add), so its typical size (standard deviation) is √<var>d</var><sub>h</sub>. For <var>d</var><sub>h</sub> = 128 that is about 11.3. Raw scores of ±11 to ±23 are common.</p>
+<div class="formula">
+  <var>Q</var> = <var>X W</var><sub>Q</sub>, &nbsp; <var>K</var> = <var>X W</var><sub>K</sub>, &nbsp; <var>V</var> = <var>X W</var><sub>V</sub>
+  <br>
+  <var>S</var> = <span class="frac"><span><var>Q K</var><sup>T</sup></span><span>&radic;<var>d</var><sub>h</sub></span></span> + <var>M</var>,
+  &nbsp;&nbsp; <var>A</var> = softmax<sub>row</sub>(<var>S</var>),
+  &nbsp;&nbsp; <var>O</var> = <var>A V</var>
+  <span class="where"><var>X</var>: the token table. <var>W</var><sub>Q</sub>, <var>W</var><sub>K</sub>, <var>W</var><sub>V</sub>: the three learned matrices. <var>S</var>: the scores. <var>M</var>: the mask (0 = allowed, −∞ = blocked). <var>A</var>: the weights; each row adds up to 1. <var>O</var>: the output, one row per token. <var>d</var><sub>h</sub>: the head size, which is how many numbers each query, key and value has.</span>
+</div>
 
-<p>Softmax on numbers that far apart is nearly one-hot. Scores [22.6, 11.3, 0] give weights [0.99999, 0.00001, 0.0000]. Divide by √128 ≈ 11.3 first and the scores become [2, 1, 0], which softmax maps to [0.665, 0.245, 0.090]. The second version can still learn: when softmax is saturated, its gradient ∂<var>w</var><sub><var>i</var></sub>/∂<var>s</var><sub><var>j</var></sub> = <var>w</var><sub><var>i</var></sub>(δ<sub><var>ij</var></sub> − <var>w</var><sub><var>j</var></sub>) is almost zero everywhere, and training stalls (partial derivatives and gradients: <a href="p3-derivatives-and-backprop.html#p3-gradient">Primer&nbsp;3</a>). Dividing by √<var>d</var><sub>h</sub> keeps the score variance near 1 regardless of head size. It is a fixed scale, not a learned one; the model can still learn sharp attention by making <var>q</var> and <var>k</var> longer.</p>
+<div class="table-wrap">
+<table class="data">
+  <tr><th>Table</th><th>Shape</th><th>For our 5 tokens in Llama 3.1 8B</th></tr>
+  <tr><td><var>X</var></td><td>tokens × model width</td><td>5 × 4,096</td></tr>
+  <tr><td><var>W</var><sub>Q</sub>, <var>W</var><sub>K</sub>, <var>W</var><sub>V</sub></td><td>model width × head size</td><td>4,096 × 128 each</td></tr>
+  <tr><td><var>Q</var>, <var>K</var>, <var>V</var></td><td>tokens × head size</td><td>5 × 128 each</td></tr>
+  <tr><td><var>S</var>, <var>A</var></td><td>tokens × tokens</td><td>5 × 5</td></tr>
+  <tr><td><var>O</var></td><td>tokens × head size</td><td>5 × 128</td></tr>
+</table>
+</div>
 
-<p>Some recent models add more guard rails on top. Gemma 2 “soft-capped” the attention scores (squashed very large ones with a tanh); Gemma 3 and Qwen3 replace that with <strong>QK-norm</strong>, an RMSNorm applied to each query and key vector before the dot product, which bounds the scores and stabilizes training.</p>
-
-<h3>The low-level view of one head</h3>
-
-<p>Three kinds of work happen, with very different hardware profiles:</p>
-
-<ul>
-<li><strong>Projections</strong> (<var>XW</var><sub>Q</sub> etc.) are ordinary matrix multiplies: 2·<var>n</var>·<var>d</var>·<var>d</var><sub>h</sub> FLOPs each (<a href="02-numbers-and-hardware.html">Chapter 2</a> covers matmul cost). In practice all heads are projected together in one big GEMM.</li>
-<li><strong><var>QK</var><sup>T</sup></strong> and <strong><var>AV</var></strong> are batched matmuls of shape (<var>n</var> × <var>d</var><sub>h</sub>)·(<var>d</var><sub>h</sub> × <var>n</var>) and (<var>n</var> × <var>n</var>)·(<var>n</var> × <var>d</var><sub>h</sub>): 2·<var>n</var>²·<var>d</var><sub>h</sub> FLOPs each. Their cost grows with <var>n</var>², not <var>n</var>.</li>
-<li><strong>Mask + softmax</strong> is a row-wise reduction: find the row max, exponentiate, sum, divide (the max-subtraction trick is in <a href="04-neural-net-toolkit.html">Chapter 4</a>). Only a few FLOPs per element, so it is limited by memory bandwidth, not compute.</li>
-</ul>
-
-<p>A naive implementation writes the <var>n</var> × <var>n</var> score matrix to GPU memory (HBM), reads it back for softmax, writes the weights, and reads them again for <var>AV</var>. That is four passes over an <var>n</var>² array per head. <strong>FlashAttention</strong> fuses all three stages into one kernel that works on tiles in on-chip SRAM and never stores <var>S</var>. That is the subject of <a href="15-serving.html">Chapter 15</a>; here it is enough to know the score matrix is a conceptual object, not necessarily a buffer.</p>
+<p>And here is the same thing in code:</p>
 
 <pre><code><span class="c"># One causal attention head in numpy (reference semantics, not fast)</span>
 <span class="k">def</span> <span class="f">attention_head</span>(X, Wq, Wk, Wv):          <span class="c"># X: (n, d); W*: (d, d_h)</span>
@@ -509,18 +525,48 @@
     S = S - S.max(axis=<span class="n">1</span>, keepdims=<span class="k">True</span>)        <span class="c"># numerical stability</span>
     A = np.exp(S); A /= A.sum(axis=<span class="n">1</span>, keepdims=<span class="k">True</span>)  <span class="c"># row softmax</span>
     <span class="k">return</span> A @ V                                <span class="c"># (n, d_h)</span></code></pre>
+
+<h3>Why divide by √d<sub>h</sub>?</h3>
+
+<p>A dot product adds up many small products. The more numbers each vector has, the bigger the total tends to be. With 128 numbers per vector, scores of ±11 to ±23 are common.</p>
+
+<p>Scores that far apart break softmax. It gives almost everything to one winner:</p>
+
+<ul>
+<li>Scores [22.6, 11.3, 0] become weights [0.99999, 0.00001, 0.0000].</li>
+<li>Divide by √128 ≈ 11.3 first, and the scores are [2, 1, 0]. The weights become [0.665, 0.245, 0.090].</li>
+</ul>
+
+<p>The first case is stuck. The winner takes almost everything, small changes do almost nothing, and learning stalls. The second case can still learn. That is the reason for the division: it keeps scores in a range where softmax works well.</p>
+
+<details class="deep-dive"><summary>Go deeper: where √d<sub>h</sub> comes from, and QK-norm</summary>
+<p>Assume the numbers in <var>q</var> and <var>k</var> are independent, with mean 0 and variance 1. Their dot product is a sum of <var>d</var><sub>h</sub> products. Variances add (<a href="p4-probability-and-information.html#p4-sqrt-n">Primer&nbsp;4</a>), so the sum has variance <var>d</var><sub>h</sub>. Its typical size is the square root of that, √<var>d</var><sub>h</sub>. For <var>d</var><sub>h</sub> = 128 this is about 11.3. Dividing by √<var>d</var><sub>h</sub> brings the variance back to about 1, whatever the head size.</p>
+<p>The gradient of softmax is ∂<var>w</var><sub><var>i</var></sub>/∂<var>s</var><sub><var>j</var></sub> = <var>w</var><sub><var>i</var></sub>(δ<sub><var>ij</var></sub> − <var>w</var><sub><var>j</var></sub>). When one weight is almost 1 and the rest are almost 0, this is almost zero everywhere (<a href="p3-derivatives-and-backprop.html#p3-gradient">Primer&nbsp;3</a> explains gradients). Almost nothing gets updated, and training stalls.</p>
+<p>The scale is fixed, not learned. A model that wants sharp attention can still get it by making <var>q</var> and <var>k</var> longer.</p>
+<p>Some newer models add extra protection. Gemma 2 squashed very large scores with a tanh. Gemma 3 and Qwen3 use <strong>QK-norm</strong> instead: they normalize each query and key with RMSNorm before the dot product. This limits how large scores can get and makes training more stable.</p>
+</details>
+
+<details class="deep-dive"><summary>Go deeper: the low-level view of one head</summary>
+<p>A head does three kinds of work, and each one stresses the hardware differently:</p>
+<ul>
+<li><strong>Projections</strong> are normal matrix multiplies. Each costs 2·<var>n</var>·<var>d</var>·<var>d</var><sub>h</sub> FLOPs (<a href="02-numbers-and-hardware.html">Chapter 2</a>), where <var>n</var> is the number of tokens and <var>d</var> is the model width. In practice all heads are projected together in one big multiply.</li>
+<li><strong>Scoring and mixing</strong> (<var>QK</var><sup>T</sup> and <var>AV</var>) cost 2·<var>n</var>²·<var>d</var><sub>h</sub> FLOPs each. They grow with <var>n</var>², not <var>n</var>.</li>
+<li><strong>Mask and softmax</strong> do little math per number. Their speed is limited by how fast memory can be read, not by compute. (<a href="04-neural-net-toolkit.html">Chapter 4</a> shows how to compute softmax safely.)</li>
+</ul>
+<p>A simple implementation writes the full score table to GPU memory, reads it back for softmax, writes the weights, and reads them again to mix the values. That is four passes over <var>n</var>² numbers per head. <strong>FlashAttention</strong> does all of it in one go, in small tiles that fit in fast on-chip memory. It never stores the full table. <a href="15-serving.html">Chapter 15</a> explains how. So the score table is a useful idea, but it may never exist in memory.</p>
+</details>
+
+<aside class="callout key"><div class="callout-title">In short</div><p>Each token asks a question (query). Every token it may look at offers a label (key) and some content (value). Good matches get more weight, and the output is a weighted mix of the values.</p></aside>
 </section>
 
 <section>
-<h2>Causal masking</h2>
+<h2 id="causal-masking">Causal masking</h2>
 
-<p>Step 4 of the stepper deleted the upper triangle. There are two reasons for this, one from training and one from inference, and they fit together.</p>
+<p>In step 4 of Figure 5.3 we blocked every token from looking at later tokens. This is called the <strong>causal mask</strong>. There are two reasons for it.</p>
 
-<p><strong>Training.</strong> A training sequence of <var>n</var> tokens contains <var>n</var> prediction problems: after <span class="tok">The</span> predict <span class="tok">␣cat</span>, after <span class="tok">The cat</span> predict <span class="tok">␣sat</span>, and so on. A transformer solves all <var>n</var> in a single forward pass, one per row (the objective itself is <a href="08-pretraining.html">Chapter 8</a>’s topic). That only works if row <var>i</var> cannot see token <var>i</var>+1, its own answer. Without the mask, row <span class="tok">␣cat</span> would attend to <span class="tok">␣sat</span> and copy it. The loss would drop to near zero and the model would learn nothing useful. With the mask, the computation at row <var>i</var> is <em>exactly</em> what it would be if the text ended at token <var>i</var>.</p>
+<p><strong>Training: no cheating.</strong> One training text gives many exercises at once. After <span class="tok">The</span>, predict <span class="tok">␣cat</span>. After <span class="tok">The cat</span>, predict <span class="tok">␣sat</span>. The model solves all of them in one pass, one per row (<a href="08-pretraining.html">Chapter 8</a>). If the row for <span class="tok">␣cat</span> could see <span class="tok">␣sat</span>, it would just copy the answer and learn nothing useful.</p>
 
-<p><strong>Inference.</strong> Generation runs left to right; when predicting the next token, future tokens do not exist yet. Because training already used the same mask, the model never learned to rely on information it will not have.</p>
-
-<p>A useful side effect: row <var>i</var> depends only on tokens 0…<var>i</var>, so appending new tokens never changes the keys and values computed for earlier positions. They can be computed once and kept. That memoization is the <strong>KV cache</strong>, and it is the whole subject of <a href="12-kv-cache.html">Chapter 12</a>.</p>
+<p><strong>Generation: the future does not exist yet.</strong> When the model writes text, later tokens have not been written. Training with the mask means the model never learned to depend on them.</p>
 
 <figure>
 <!--GEN:mask-->
@@ -584,28 +630,32 @@
 <text x="40" y="388" font-size="15" fill="#687084">lower triangle = allowed</text>
 </svg>
 <!--/GEN:mask-->
-<figcaption><span class="fig-label">Figure 5.4</span> — The causal mask as a grid: row = query position, column = key position. Blue cells are allowed. One forward pass yields five next-token predictions, each computed as if the text stopped at that row. Without the mask, a row could read the very token it is supposed to predict (red arrow).</figcaption>
+<figcaption><span class="fig-label">Figure 5.4</span> — The causal mask. Rows are the tokens that look, columns are the tokens being looked at. Blue cells are allowed. Without the mask, a row could read the token it is supposed to predict (red arrow).</figcaption>
 </figure>
 
-<aside class="callout deep"><div class="callout-title">Low-level: how the mask is applied</div><p>Conceptually the mask is a matrix <var>M</var> added to the scores before softmax. Real kernels never build it. A fused attention kernel processes the score matrix in tiles; tiles fully above the diagonal are skipped (about half of all work for long sequences), tiles on the diagonal apply the mask per element, and tiles below run unmasked. Implementations often use a large finite negative number instead of −∞, because a row that is entirely −∞ (for example a padding row) would make softmax compute 0/0 = NaN.</p>
-<p>When training on several documents packed into one long sequence, the mask can also block attention across document boundaries, giving a block-diagonal causal pattern. Llama 3 used this and found it mattered most during long-context training.</p></aside>
+<p>The mask also gives us a useful bonus. The row of a token depends only on that token and the ones before it. So adding new tokens at the end never changes the keys and values of old ones. We can compute them once and keep them. This is the <strong>KV cache</strong>, the topic of <a href="12-kv-cache.html">Chapter 12</a>.</p>
 
-<p>Encoder models like BERT use no mask; every token sees the whole input. That works for classification and search embeddings, but such a model cannot generate text left to right. Every model in this blog is a decoder with a causal mask.</p>
+<details class="deep-dive"><summary>Go deeper: how the mask is applied in real code</summary>
+<p>On paper, the mask is a table <var>M</var> that we add to the scores before softmax. Real GPU code never builds that table. It works through the scores in tiles:</p>
+<ul>
+<li>Tiles fully above the diagonal are skipped. For long texts that saves about half of the work.</li>
+<li>Tiles on the diagonal apply the mask cell by cell.</li>
+<li>Tiles below the diagonal need no mask.</li>
+</ul>
+<p>Code often uses a very large negative number instead of −∞. If every cell in a row were −∞ (for example in a padding row), softmax would compute 0/0 and return NaN.</p>
+<p>Training often packs several documents into one long sequence. The mask can then also stop tokens from looking into another document. Llama 3 did this, and found it mattered most when training on long contexts.</p>
+<p>Some models, such as BERT, use no causal mask. Every token sees the whole text. That is good for classification and search, but such a model cannot write text from left to right. Every model in this book uses the causal mask.</p>
+</details>
 </section>
 
 <section>
-<h2>Many heads in parallel</h2>
+<h2 id="many-heads-in-parallel">Many heads in parallel</h2>
 
-<p>One head computes one weighted average per token. But a token typically needs several different things at once. <span class="tok">␣the</span> might want to know the previous word, the verb of the clause and the subject being discussed. A single softmax has to spread one unit of attention across all of them, and the values it gets back are blended into one vector. Asking one lookup to serve several purposes muddles all of them.</p>
+<p>A token often needs several things at once. <span class="tok">␣the</span> may want the previous word, the verb and the subject of the sentence. One head has to blend all of that into one mix, and the result gets muddy.</p>
 
-<p>The fix is to run <var>h</var> heads side by side, each with its own <var>W</var><sub>Q</sub>, <var>W</var><sub>K</sub>, <var>W</var><sub>V</sub>, so each can learn its own notion of “relevant”. To keep the cost the same as one wide head, each head is made narrow: <var>d</var><sub>h</sub> = <var>d</var>/<var>h</var>. Llama 3.1 8B uses <var>h</var> = 32 heads of <var>d</var><sub>h</sub> = 128 (32 × 128 = 4,096 = <var>d</var>). The head outputs are concatenated back to width <var>d</var> and passed through one more learned matrix, <var>W</var><sub>O</sub>.</p>
+<p>The fix is to run many heads side by side. Each head has its own learned matrices, so each can look for something different. This is <strong>multi-head attention</strong>.</p>
 
-<div class="formula">
-  head<sub><var>k</var></sub> = Attention(<var>X W</var><sub>Q</sub><sup>(<var>k</var>)</sup>, <var>X W</var><sub>K</sub><sup>(<var>k</var>)</sup>, <var>X W</var><sub>V</sub><sup>(<var>k</var>)</sup>)
-  <br>
-  MHA(<var>X</var>) = Concat(head<sub>1</sub>, …, head<sub><var>h</var></sub>) · <var>W</var><sub>O</sub> = Σ<sub><var>k</var></sub> head<sub><var>k</var></sub> · <var>W</var><sub>O</sub><sup>(<var>k</var>)</sup>
-  <span class="where">head<sub><var>k</var></sub> ∈ ℝ<sup><var>n</var>×<var>d</var><sub>h</sub></sup>: output of head <var>k</var>. <var>W</var><sub>O</sub> ∈ ℝ<sup><var>h</var>·<var>d</var><sub>h</sub>×<var>d</var></sup>: output projection; <var>W</var><sub>O</sub><sup>(<var>k</var>)</sup> is its block of <var>d</var><sub>h</sub> rows that belongs to head <var>k</var>. The second form shows that “concatenate, then multiply” equals “each head projects its own output, then sum”: heads write into the token’s vector independently and additively.</span>
-</div>
+<p>To keep the cost the same as one big head, each head is small. Llama 3.1 8B has a width of 4,096. It uses 32 heads of size 128, and 32 × 128 = 4,096. At the end, the outputs of all heads are placed side by side and mixed by one more learned matrix, <var>W</var><sub>O</sub>.</p>
 
 <figure class="stepper" data-steps="4" data-interval="3000">
 <!--GEN:mha-->
@@ -685,42 +735,61 @@
 </svg>
 <!--/GEN:mha-->
   <div class="step-captions">
-    <p data-step-only="1"><b>Step 1 · Split.</b> One big projection gives <var>Q</var> (<var>n</var> × 4,096); it is viewed as 32 slices of 128 columns, one per head. Same for <var>K</var> and <var>V</var>.</p>
-    <p data-step-only="2"><b>Step 2 · Attend in parallel.</b> Each head computes its own <var>n</var> × <var>n</var> pattern with its own queries and keys. Patterns differ: one head looks one token back, another at the first token, another by content (illustrative).</p>
-    <p data-step-only="3"><b>Step 3 · Concatenate.</b> The 32 outputs (<var>n</var> × 128 each) are laid side by side into one <var>n</var> × 4,096 matrix. No arithmetic, just layout.</p>
-    <p data-step-only="4"><b>Step 4 · Mix.</b> <var>W</var><sub>O</sub> (4,096 × 4,096) combines the heads’ findings into one update per token, which is added to the token’s running vector (the residual stream, <a href="06-transformer.html">Chapter 6</a>).</p>
+    <p data-step-only="1"><b>Step 1 · Split.</b> One big multiply makes <var>Q</var> with 4,096 numbers per token. We view it as 32 slices of 128, one per head. <var>K</var> and <var>V</var> work the same way.</p>
+    <p data-step-only="2"><b>Step 2 · Attend in parallel.</b> Each head builds its own attention pattern. One may look one token back, another at the first token, another at related words.</p>
+    <p data-step-only="3"><b>Step 3 · Concatenate.</b> The 32 outputs are placed side by side, giving 4,096 numbers per token again. No math happens here.</p>
+    <p data-step-only="4"><b>Step 4 · Mix.</b> <var>W</var><sub>O</sub> combines what the heads found into one update per token. The update is added to the token’s running vector, called the residual stream (<a href="06-transformer.html">Chapter 6</a>).</p>
   </div>
-  <figcaption><span class="fig-label">Figure 5.5</span> — Multi-head attention: heads are parallel lanes with private projections and private attention patterns. Only four of Llama 3.1 8B’s 32 heads are drawn. The mini heatmaps are illustrative.</figcaption>
+  <figcaption><span class="fig-label">Figure 5.5</span> — Multi-head attention. Each head has its own matrices and its own pattern. Only four of the 32 heads are drawn, and the patterns are made up.</figcaption>
 </figure>
 
-<h3>Shapes and memory layout</h3>
+<details class="deep-dive"><summary>Go deeper: the multi-head formula</summary>
+<div class="formula">
+  head<sub><var>k</var></sub> = Attention(<var>X W</var><sub>Q</sub><sup>(<var>k</var>)</sup>, <var>X W</var><sub>K</sub><sup>(<var>k</var>)</sup>, <var>X W</var><sub>V</sub><sup>(<var>k</var>)</sup>)
+  <br>
+  MHA(<var>X</var>) = Concat(head<sub>1</sub>, …, head<sub><var>h</var></sub>) · <var>W</var><sub>O</sub> = Σ<sub><var>k</var></sub> head<sub><var>k</var></sub> · <var>W</var><sub>O</sub><sup>(<var>k</var>)</sup>
+  <span class="where"><var>h</var>: number of heads. head<sub><var>k</var></sub>: the output of head <var>k</var>, <var>n</var> × <var>d</var><sub>h</sub>. <var>W</var><sub>O</sub>: the output matrix, (<var>h</var>·<var>d</var><sub>h</sub>) × <var>d</var>. <var>W</var><sub>O</sub><sup>(<var>k</var>)</sup>: the <var>d</var><sub>h</sub> rows of it that belong to head <var>k</var>.</span>
+</div>
+<p>The two forms on the second line are equal. The second one is useful to remember: each head writes its own update, and the updates are simply added together.</p>
+</details>
 
-<p>Nothing is actually split into separate matrices. With a batch of <var>B</var> sequences:</p>
-
+<details class="deep-dive"><summary>Go deeper: shapes, memory layout and parameter count</summary>
+<p>Real code does not split anything into separate matrices. With a batch of <var>B</var> sequences:</p>
 <ol>
-<li><var>X</var> is (<var>B</var>, <var>n</var>, 4096). One GEMM with <var>W</var><sub>Q</sub> (4096 × 4096) gives <var>Q</var> as (<var>B</var>, <var>n</var>, 4096).</li>
-<li>Reshape to (<var>B</var>, <var>n</var>, 32, 128). In row-major memory this is free: each token’s 4,096 numbers are already 32 consecutive runs of 128.</li>
-<li>Transpose to (<var>B</var>, 32, <var>n</var>, 128) so each head’s rows are contiguous. This is either a real copy or a strided view that the attention kernel reads directly.</li>
-<li>Run batched matmuls over the (<var>B</var>, 32) batch dimensions; then transpose back to (<var>B</var>, <var>n</var>, 32, 128), reshape to (<var>B</var>, <var>n</var>, 4096) and multiply by <var>W</var><sub>O</sub>.</li>
+<li>Multiply <var>X</var>, shape (<var>B</var>, <var>n</var>, 4096), by <var>W</var><sub>Q</sub>. The result has the same shape.</li>
+<li>Reshape to (<var>B</var>, <var>n</var>, 32, 128). This is free. The 4,096 numbers of a token already sit in memory as 32 runs of 128.</li>
+<li>Swap two axes to get (<var>B</var>, 32, <var>n</var>, 128), so each head has its rows together. This is either a real copy or just a different way of reading the same memory.</li>
+<li>Run attention for all heads at once. Then undo the swap and the reshape, and multiply by <var>W</var><sub>O</sub>.</li>
 </ol>
-
-<p>Per layer, Llama 3.1 8B’s attention weights are <var>W</var><sub>Q</sub> 16,777,216 + <var>W</var><sub>K</sub> 4,194,304 + <var>W</var><sub>V</sub> 4,194,304 + <var>W</var><sub>O</sub> 16,777,216 = 41,943,040 parameters. (<var>W</var><sub>K</sub> and <var>W</var><sub>V</sub> are only 4,096 × 1,024 because of grouped-query attention, explained later.) Over 32 layers that is 1.34 B parameters, about 17% of the model; the MLPs hold most of the rest (<a href="06-transformer.html">Chapter 6</a> does the full count). Each token passing through the four projections costs 2 × 41.9 M ≈ 84 MFLOP per layer, or 2.7 GFLOP for all 32 layers, part of the ≈ 16 GFLOP per token the whole model needs.</p>
+<p>In Llama 3.1 8B, the attention matrices of one layer hold this many parameters:</p>
+<ul>
+<li><var>W</var><sub>Q</sub>: 16,777,216</li>
+<li><var>W</var><sub>K</sub>: 4,194,304</li>
+<li><var>W</var><sub>V</sub>: 4,194,304</li>
+<li><var>W</var><sub>O</sub>: 16,777,216</li>
+<li>Total: 41,943,040</li>
+</ul>
+<p><var>W</var><sub>K</sub> and <var>W</var><sub>V</sub> are smaller (4,096 × 1,024) because heads share keys and values, as we will see later in this chapter. Over 32 layers this adds up to 1.34 B parameters, about 17% of the model. The MLPs hold most of the rest (<a href="06-transformer.html">Chapter 6</a> counts everything).</p>
+<p>Passing one token through these four matrices costs about 84 MFLOP per layer (2 × 41.9 M). For all 32 layers that is 2.7 GFLOP, out of about 16 GFLOP per token for the whole model.</p>
+</details>
 </section>
 
 <section>
-<h2>What heads learn</h2>
+<h2 id="what-heads-learn">What heads learn</h2>
 
-<p>Because each head has its own projections, heads specialize during training. Interpretability research has found several recurring types. These are measured in real models, but any particular head is usually messier than the clean description.</p>
+<p>Nobody tells a head what to do. But when researchers look inside trained models, they keep finding the same types:</p>
 
 <ul>
-<li><strong>Previous-token heads</strong> attend almost entirely to position <var>i</var>−1. They copy “what came just before me” into each token’s vector. Many later mechanisms build on this.</li>
-<li><strong>First-token (sink) heads</strong> put most of their weight on the first token. This is usually a way of doing nothing, explained in the section on attention sinks below.</li>
-<li><strong>Content heads</strong> attend by meaning: a verb to its subject, a pronoun to the name it refers to, a closing bracket to its opening bracket.</li>
-<li><strong>Induction heads</strong> implement copying: if the text earlier contained “… A B …” and the current token is A again, attend to the B that followed last time and predict B.</li>
-<li><strong>Positional heads</strong> attend at a fixed offset or to recent tokens with a smooth decay.</li>
+<li><strong>Previous-token heads</strong> look one token back.</li>
+<li><strong>Content heads</strong> connect related words: a verb and its subject, a pronoun and the name it stands for, or a closing bracket and its opening bracket.</li>
+<li><strong>Positional heads</strong> look at recent tokens, or at a fixed distance.</li>
+<li><strong>Sink heads</strong> put most of their weight on the first token. This is usually a way of doing nothing. We explain it later in this chapter.</li>
+<li><strong>Induction heads</strong> copy patterns. If the text had “A B” before and we see A again, they predict B.</li>
 </ul>
 
-<p>Induction heads deserve a closer look because they show how heads in different layers <em>compose</em>. Anthropic’s 2022 study found that they appear suddenly during training, at the same moment the model gets much better at using earlier context (“in-context learning”), and argued they are a major mechanism for it. An induction head cannot exist in a one-layer model; it needs a previous-token head in an earlier layer.</p>
+<p>Real heads are usually messier than these neat descriptions.</p>
+
+<p>Induction heads are worth a closer look, because they show two heads working together. Say the text is “Harry Potter … Harry”. The model should predict <span class="tok">␣Potter</span>. Step through how it does that:</p>
 
 <figure class="stepper" data-steps="3" data-interval="3400">
 <svg viewBox="0 0 1000 345" role="img" aria-label="Stepper: an induction circuit. A previous-token head writes each token's predecessor into it; an induction head at the second Harry finds the token preceded by Harry and copies Potter.">
@@ -768,14 +837,23 @@
   </g>
 </svg>
   <div class="step-captions">
-    <p data-step-only="1"><b>Step 1.</b> In an earlier layer, a previous-token head copies each token’s predecessor into it. The vector for <span class="tok">␣Potter</span> now also says “I came after Harry”.</p>
-    <p data-step-only="2"><b>Step 2.</b> In a later layer, the induction head at the second <span class="tok">␣Harry</span> issues a query that matches keys saying “I came after Harry”. Only <span class="tok">␣Potter</span> has that. (The second Harry is a different token from the first, because of the leading space, but their embeddings are close.)</p>
-    <p data-step-only="3"><b>Step 3.</b> The value of <span class="tok">␣Potter</span> is copied into the last position, which pushes the prediction toward <span class="tok">␣Potter</span>. This works for names the model has never seen in training.</p>
+    <p data-step-only="1"><b>Step 1.</b> In an earlier layer, a previous-token head tells each token what came before it. Now <span class="tok">␣Potter</span> also carries the note “I came after Harry”.</p>
+    <p data-step-only="2"><b>Step 2.</b> In a later layer, the second <span class="tok">␣Harry</span> asks: “who came after Harry?” Only <span class="tok">␣Potter</span> matches. (The two Harrys are different tokens because of the space in front, but their vectors are close.)</p>
+    <p data-step-only="3"><b>Step 3.</b> The value of <span class="tok">␣Potter</span> is copied to the last position. This pushes the prediction toward <span class="tok">␣Potter</span>. It even works for names the model never saw in training.</p>
   </div>
-  <figcaption><span class="fig-label">Figure 5.6</span> — An induction circuit: two heads in different layers cooperate. The first shifts information one position forward; the second searches on it. Simplified from Olsson et al. (2022).</figcaption>
+  <figcaption><span class="fig-label">Figure 5.6</span> — Two heads in different layers work together to copy a pattern. Simplified from Olsson et al. (2022).</figcaption>
 </figure>
 
-<p>Two cautions. First, attention weights show <em>where</em> a head reads, not <em>what</em> it moves: the value vectors and <var>W</var><sub>O</sub> decide that, and a head can attend strongly to a token whose value is almost zero. Second, heads are redundant; removing many individual heads barely changes model quality. <a href="06-transformer.html">Chapter 6</a> touches on the wider interpretability toolkit.</p>
+<details class="deep-dive"><summary>Go deeper: why induction heads matter, and two warnings</summary>
+<p>An induction head needs a previous-token head in an earlier layer. So a model with only one layer cannot have one.</p>
+<p>In 2022, Anthropic found that induction heads appear suddenly during training. At the same moment, the model gets much better at using what it read earlier in the text. The authors argued that these heads are a major reason for that skill, which is called <em>in-context learning</em>.</p>
+<p>Two warnings when you look at attention patterns:</p>
+<ul>
+<li>The weights show <em>where</em> a head looks, not <em>what</em> it takes. A head can look hard at a token whose value is almost zero.</li>
+<li>Heads back each other up. Removing one often changes very little.</li>
+</ul>
+<p><a href="06-transformer.html">Chapter 6</a> covers more ways to look inside a model.</p>
+</details>
 
 <div class="widget" id="ch05-explorer">
   <div class="widget-title">Try it: attention-pattern explorer</div>
@@ -798,16 +876,16 @@
       <div class="readout" id="ch05-ex-read" style="margin-top:8px;min-width:0"></div>
     </div>
   </div>
-  <p class="ch05-note">Hover or click a token (or a heatmap row) to see where it looks. Heatmap: row = query token, column = key token; darker = more weight; the grey triangle is masked. All patterns are <strong>illustrative</strong>, generated from hand-written rules plus a softmax, not read out of a real model.</p>
+  <p class="ch05-note">Hover or click a token to see where it looks. Each row is a token that looks, each column a token being looked at. Darker means more weight. Grey cells are masked. These patterns are <strong>made up</strong> with simple rules. They do not come from a real model.</p>
 </div>
 </section>
 
 <section>
-<h2>Position: attention is blind to order</h2>
+<h2 id="position-attention-is-blind-to-order">Position: attention is blind to order</h2>
 
-<p>Look back at the formulas. Nothing in them refers to where a token sits. If you shuffle the rows of <var>X</var>, the rows of <var>Q</var>, <var>K</var> and <var>V</var> shuffle the same way, the score matrix gets its rows and columns permuted, and the output rows come out shuffled in the same way. Attention treats its input as a <em>set</em> of (key, value) pairs: a weighted sum does not care about the order of its terms. Mathematicians call this permutation equivariance.</p>
+<p>Look at the steps again. Nothing in them says <em>where</em> a token is. Attention sees a bag of tokens, not a list.</p>
 
-<p>That is a problem for language. “The dog bites the man.” and “The man bites the dog.” contain exactly the same tokens. For the final <span class="tok">.</span>, which sees every token in both sentences, attention without position information would produce bit-identical outputs, and so identical predictions for what comes next.</p>
+<p>That is a big problem for language. “The dog bites the man.” and “The man bites the dog.” use exactly the same tokens. Without position information, the final <span class="tok">.</span> gets the same result for both. The model could not tell who got bitten.</p>
 
 <figure>
 <svg viewBox="0 0 1000 300" role="img" aria-label="Two sentences with the same tokens in different order produce the same attention output at the final period when no position information is used.">
@@ -849,41 +927,41 @@
   <text x="30" y="140" font-size="15" fill="#687084">Same multiset of tokens, different meaning.</text>
   <text x="30" y="282" font-size="15" fill="#687084">A weighted sum over a set cannot tell who bit whom.</text>
 </svg>
-<figcaption><span class="fig-label">Figure 5.7</span> — Without positional information, attention sees a bag of (key, value) pairs. The final period gets the same output in both sentences, so the model would make the same prediction for both.</figcaption>
+<figcaption><span class="fig-label">Figure 5.7</span> — Without position information, both sentences look the same to the final period.</figcaption>
 </figure>
 
-<p>(A causal mask leaks a little position information: a token can “count” how many tokens it sees. Models trained with no positional encoding at all, called NoPE, do learn some position from this. But explicit position signals work much better, and every major model uses them.)</p>
+<p>So we must tell the model where each token is. Early models simply added a “position vector” to each token. Almost every open model since 2023 uses a neater trick, called <strong>RoPE</strong>. The next section explains it.</p>
 
-<h3>A short history of position signals</h3>
-
+<details class="deep-dive"><summary>Go deeper: a short history of position signals</summary>
 <ul>
-<li><strong>Sinusoidal, added (2017).</strong> The original transformer added a fixed vector to each embedding: dimension pair <var>i</var> of position <var>t</var> held sin(<var>t</var>·ω<sub><var>i</var></sub>) and cos(<var>t</var>·ω<sub><var>i</var></sub>) with frequencies ω<sub><var>i</var></sub> = 10,000<sup>−2<var>i</var>/<var>d</var></sup>, a geometric ladder from fast to slow. Keep this idea in mind; RoPE reuses it.</li>
-<li><strong>Learned, added.</strong> GPT-2 and BERT learned a separate table of position vectors (1,024 and 512 rows). Simple, but the model has nothing to use beyond the last row of the table.</li>
-<li><strong>Relative biases.</strong> Instead of changing the input, add a learned or fixed bias to each score based on the distance <var>i</var>−<var>j</var>. T5 used learned biases per distance bucket. <strong>ALiBi</strong> (2021) adds a fixed penalty −<var>m</var>·(<var>i</var>−<var>j</var>) with a different slope <var>m</var> per head (a geometric series such as 1/2, 1/4, …, 1/256). Distant tokens are simply discouraged. ALiBi extrapolates gracefully to longer inputs; BLOOM and MPT used it.</li>
-<li><strong>Rotary (RoPE, 2021).</strong> Rotate queries and keys by a position-dependent angle. Used by Llama, Mistral, Qwen, Gemma, DeepSeek, gpt-oss and nearly every open model since 2023. The next section explains it in detail.</li>
+<li><strong>Sinusoidal (2017).</strong> The original transformer added a fixed pattern of sines and cosines to each embedding. For position <var>t</var>, pair <var>i</var> holds sin(<var>t</var>·ω<sub><var>i</var></sub>) and cos(<var>t</var>·ω<sub><var>i</var></sub>), with ω<sub><var>i</var></sub> = 10,000<sup>−2<var>i</var>/<var>d</var></sup>. Some pairs change fast, others slowly. RoPE reuses this idea.</li>
+<li><strong>Learned.</strong> GPT-2 and BERT learned a table with one vector per position (1,024 and 512 rows). This is simple, but the model has nothing for positions past the end of the table.</li>
+<li><strong>Relative bias.</strong> Here the score itself changes, based on how far apart two tokens are. T5 learned these changes. <strong>ALiBi</strong> (2021) subtracts a fixed amount per token of distance, −<var>m</var>·(<var>i</var>−<var>j</var>). Each head has its own slope <var>m</var>, such as 1/2, 1/4, …, 1/256. Far tokens are simply made less attractive. It handles longer texts well, and BLOOM and MPT used it.</li>
+<li><strong>Rotary, or RoPE (2021).</strong> Rotate queries and keys by an angle that depends on position. Llama, Mistral, Qwen, Gemma, DeepSeek and gpt-oss all use it.</li>
 </ul>
+<p>The formal name for “blind to order” is <em>permutation equivariance</em>: shuffle the input rows, and the output rows are shuffled in the same way.</p>
+<p>The causal mask does leak a little about position, because a token can “count” how many tokens it sees. Models with no position signal at all (called NoPE) do learn something from this. But a clear signal works much better.</p>
+</details>
 </section>
 
 <section>
-<h2>RoPE: position as rotation</h2>
+<h2 id="rope-position-as-rotation">RoPE: position as rotation</h2>
 
-<p>What we want is for the score between a query at position <var>m</var> and a key at position <var>n</var> to depend on <em>how far apart</em> they are, <var>m</var> − <var>n</var>, not on where they sit in absolute terms. “The word right before me” should mean the same thing at position 10 and at position 10,000.</p>
+<p>What should the model know about position? Mostly <em>distance</em>. “The word right before me” should mean the same thing at position 10 and at position 10,000.</p>
 
-<p>RoPE gets this with a geometric trick. Split the <var>d</var><sub>h</sub> numbers of a query or key into <var>d</var><sub>h</sub>/2 pairs, and treat each pair as a point in a 2D plane. At position <var>t</var>, rotate pair <var>i</var> by the angle <var>t</var>·θ<sub><var>i</var></sub>. Rotation does not change a vector’s length (<a href="p2-vectors-and-matrices.html#p2-rotation">Primer&nbsp;2</a> covers rotation matrices), and the dot product of two vectors depends only on their lengths and the angle between them. If the query was rotated by <var>m</var>θ and the key by <var>n</var>θ, the angle between them changed by exactly (<var>m</var> − <var>n</var>)θ. The absolute positions cancel out; only the offset remains.</p>
+<p>RoPE (rotary position embedding) does this with rotation. Think of a clock:</p>
 
-<p>Each pair rotates at a different speed, using the same geometric ladder as the 2017 sinusoids. Picture a clock with 64 hands. The fastest hand turns about one radian per token, so it distinguishes “1 token back” from “2 tokens back” clearly, but it wraps around every ~6 tokens. The slowest hands barely move from one token to the next, but they keep turning steadily across hundreds of thousands of tokens, so they tell “near” from “far”. Together they work like the digits of an odometer: fast digits for fine position, slow digits for coarse position.</p>
+<ul>
+<li>Each token’s query and key get a clock hand. What the token contains decides where the hand starts.</li>
+<li>For every step forward in the text, the hand turns by a fixed angle.</li>
+<li>To compare two tokens, we look at the <em>angle between</em> their hands.</li>
+</ul>
 
-<div class="formula">
-  θ<sub><var>i</var></sub> = <var>b</var><sup>−2<var>i</var>/<var>d</var><sub>h</sub></sup>, &nbsp;
-  <span style="white-space:nowrap">[<var>x</var>′<sub>2<var>i</var></sub>, <var>x</var>′<sub>2<var>i</var>+1</sub>] = [<var>x</var><sub>2<var>i</var></sub> cos <var>t</var>θ<sub><var>i</var></sub> − <var>x</var><sub>2<var>i</var>+1</sub> sin <var>t</var>θ<sub><var>i</var></sub>, &nbsp;<var>x</var><sub>2<var>i</var></sub> sin <var>t</var>θ<sub><var>i</var></sub> + <var>x</var><sub>2<var>i</var>+1</sub> cos <var>t</var>θ<sub><var>i</var></sub>]</span>
-  <br>
-  ⟨<var>R</var><sub><var>m</var></sub><var>q</var>, <var>R</var><sub><var>n</var></sub><var>k</var>⟩ = <var>q</var><sup>T</sup><var>R</var><sub><var>m</var></sub><sup>T</sup><var>R</var><sub><var>n</var></sub><var>k</var> = <var>q</var><sup>T</sup><var>R</var><sub><var>n</var>−<var>m</var></sub><var>k</var>
-  <span class="where"><var>i</var> = 0 … <var>d</var><sub>h</sub>/2 − 1: index of a dimension pair. θ<sub><var>i</var></sub>: rotation speed of pair <var>i</var> in radians per token. <var>b</var>: the base (10,000 in the paper and Llama 2; 500,000 in Llama 3). <var>t</var>: the token’s position. <var>R</var><sub><var>t</var></sub>: the block-diagonal matrix that rotates every pair by its angle <var>t</var>θ<sub><var>i</var></sub>. Because rotations compose (<var>R</var><sub><var>m</var></sub><sup>T</sup> = <var>R</var><sub>−<var>m</var></sub>), the score depends only on <var>n</var> − <var>m</var>. In complex-number form: pair <var>i</var> is <var>z</var> = <var>x</var><sub>2<var>i</var></sub> + i·<var>x</var><sub>2<var>i</var>+1</sub>, and RoPE multiplies it by e<sup>i<var>t</var>θ<sub><var>i</var></sub></sup>.</span>
-</div>
+<p>Take two tokens that are 3 apart, and move both of them. The angle between their hands is the same at positions 2 and 5 as at 1,002 and 1,005. Turning a hand does not change its length. The dot product depends only on the two lengths and the angle between them. So the score depends on the distance, and the exact positions cancel out.</p>
 
-<p><strong>Worked example.</strong> Take one pair with θ = 0.5 rad/token, and let <var>q</var> = <var>k</var> = (1, 0) before rotation. Query at <var>m</var> = 5, key at <var>n</var> = 2: <var>q</var> is rotated by 2.5 rad, <var>k</var> by 1.0 rad, the angle between them is 1.5 rad and <var>q</var>·<var>k</var> = cos 1.5 ≈ 0.071. Move both 8 tokens later (<var>m</var> = 13, <var>n</var> = 10): rotations of 6.5 and 5.0 rad, still 1.5 rad apart, still 0.071. Same offset, same score.</p>
+<p>One hand is not enough. A fast hand can tell “1 back” from “2 back”, but it soon comes full circle and repeats. A slow hand can tell near from far, but not small steps. So RoPE uses many hands at different speeds. They work like the digits of a car’s odometer: some change quickly, some slowly.</p>
 
-<p><strong>Llama 3.1 8B numbers.</strong> <var>d</var><sub>h</sub> = 128 gives 64 pairs; <var>b</var> = 500,000. Pair 0 turns θ<sub>0</sub> = 1 rad per token (one revolution every 2π ≈ 6.3 tokens). Pair 16 turns 0.0376 rad/token (a revolution every 167 tokens), pair 32 every 4,443 tokens, and pair 63 at 2.46 × 10<sup>−6</sup> rad/token, one revolution every 2.56 million tokens. A larger base slows the slow hands down further, so distant positions stay distinguishable. Meta raised the base from 10,000 to 500,000 for Llama 3 to support longer contexts.</p>
+<p>In Llama 3.1 8B, the 128 numbers of a query or key are split into 64 pairs. Each pair is a point on a flat plane, and each pair rotates at its own speed.</p>
 
 <figure id="ch05-rope-fig">
 <svg viewBox="0 0 1000 490" role="img" aria-label="Animated RoPE: four dimension pairs rotate at different speeds as the position increases. Below, a query and a key three positions apart rotate together, so the angle between them and their dot product stay constant.">
@@ -901,22 +979,17 @@
     <text x="882" y="448" text-anchor="middle" fill="#687084">constant while both move</text>
   </g>
 </svg>
-<figcaption><span class="fig-label">Figure 5.8</span> — RoPE, animated. <b>Top:</b> as the position grows, pair 0 spins fast and pair 3 crawls; the shaded arc is the angle accumulated so far. <b>Bottom:</b> a query (blue) and a key (orange) three positions apart rotate by the same amount each step, so the angle between them in every pair, and therefore their dot product, never changes. Toy sizes (d<sub>h</sub> = 8, base 100) so the motion is visible.</figcaption>
+<figcaption><span class="fig-label">Figure 5.8</span> — RoPE in motion. <b>Top:</b> as the position grows, pair 0 spins fast and pair 3 barely moves. <b>Bottom:</b> a query (blue) and a key (orange), three tokens apart, turn together. The angle between them never changes. (Toy sizes, so you can see the motion.)</figcaption>
 </figure>
 
-<h3>What RoPE does and does not touch</h3>
+<p><strong>A small example.</strong> Take one pair that turns 0.5 radians per token. The query and the key both start as (1, 0).</p>
 
 <ul>
-<li>RoPE is applied to <var>q</var> and <var>k</var> <em>after</em> the projections and <em>before</em> the dot product. Values are not rotated: position influences where a head looks, not what it carries.</li>
-<li>Keys are stored in the KV cache already rotated. A cached key permanently encodes its position, which is why tricks that move or evict cached tokens have to think about positions (<a href="12-kv-cache.html">Chapter 12</a>).</li>
-<li>It adds no parameters. The cost is one 2×2 rotation per pair: about 6 FLOPs per pair, roughly 400 FLOPs per 128-dim vector, negligible next to the projections. The cos/sin values form an <var>n</var> × <var>d</var><sub>h</sub>/2 table that is precomputed or generated inside a fused kernel.</li>
-<li>Because the score involves cos((<var>m</var> − <var>n</var>)θ<sub><var>i</var></sub>) terms at many frequencies, contributions from different pairs fall out of phase as distance grows, which gives a soft bias toward nearby tokens. The RoFormer paper calls this long-term decay. Try it in the playground below.</li>
-<li>Some models rotate only part of each head (“partial RoPE”) and leave the rest position-free. MLA, later in this chapter, does a version of this.</li>
+<li>Query at position 5, key at position 2. They turn by 2.5 and 1.0 radians. The angle between them is 1.5, so the score is cos 1.5 ≈ 0.071.</li>
+<li>Move both 8 tokens later, to 13 and 10. They turn by 6.5 and 5.0 radians. The angle is still 1.5, and the score is still 0.071.</li>
 </ul>
 
-<details class="deep-dive"><summary>Optional deep dive: the two pair layouts (a real-world bug source)</summary>
-<p>“Pair <var>i</var>” can mean two different things. Meta’s original Llama code views the head as complex numbers, so pairs are <em>adjacent</em> dimensions (0,1), (2,3), …. Hugging Face’s implementation uses a <code>rotate_half</code> function that pairs dimension <var>i</var> with dimension <var>i</var> + <var>d</var><sub>h</sub>/2, that is (0,64), (1,65), …, and its conversion script permutes the rows of <var>W</var><sub>Q</sub> and <var>W</var><sub>K</sub> to match. Both are correct as long as weights and code agree; llama.cpp calls them the “normal” and “NeoX” RoPE types. Load weights with the wrong convention and nothing crashes: the model just produces fluent-looking nonsense.</p>
-</details>
+<p>Same distance, same score. Try it yourself:</p>
 
 <div class="widget" id="ch05-rope">
   <div class="widget-title">Try it: RoPE playground</div>
@@ -939,43 +1012,70 @@
     <div>q·k without RoPE (any m, n)<b id="ch05-rp-raw">0</b></div>
   </div>
   <svg id="ch05-rp-chart" viewBox="0 0 1000 250" role="img" aria-label="Score as a function of offset" style="margin-top:12px"></svg>
-  <p class="ch05-note">A toy head with d<sub>h</sub> = 16 (8 pairs) and fixed, made-up q and k vectors. The number under each dial is that pair’s contribution to q·k. Press “shift both”: the positions change, the score does not. The chart shows the score for every offset 0–255; with base 100 it decays and wiggles quickly, with large bases the slow pairs barely move over this range.</p>
+  <p class="ch05-note">A toy head with 8 pairs and made-up vectors. Press “shift both”: the positions change, but the score does not. The number under each dial is how much that pair adds to the score. The chart shows the score for every distance from 0 to 255. The base sets how slow the slow hands are. With base 100, the score drops and wiggles quickly. With a large base, the slow pairs barely move over this range.</p>
 </div>
+
+<p>Three facts to remember:</p>
+<ul>
+<li>RoPE turns queries and keys, but not values. Position changes where a head looks, not what it takes.</li>
+<li>It has nothing to learn, so it adds no parameters. It also costs almost no time.</li>
+<li>Keys are already rotated when they go into the KV cache. This matters if you want to move or delete cached tokens (<a href="12-kv-cache.html">Chapter 12</a>).</li>
+</ul>
+
+<details class="deep-dive"><summary>Go deeper: the RoPE formula, and Llama’s numbers</summary>
+<div class="formula">
+  θ<sub><var>i</var></sub> = <var>b</var><sup>−2<var>i</var>/<var>d</var><sub>h</sub></sup>, &nbsp;
+  <span style="white-space:nowrap">[<var>x</var>′<sub>2<var>i</var></sub>, <var>x</var>′<sub>2<var>i</var>+1</sub>] = [<var>x</var><sub>2<var>i</var></sub> cos <var>t</var>θ<sub><var>i</var></sub> − <var>x</var><sub>2<var>i</var>+1</sub> sin <var>t</var>θ<sub><var>i</var></sub>, &nbsp;<var>x</var><sub>2<var>i</var></sub> sin <var>t</var>θ<sub><var>i</var></sub> + <var>x</var><sub>2<var>i</var>+1</sub> cos <var>t</var>θ<sub><var>i</var></sub>]</span>
+  <br>
+  ⟨<var>R</var><sub><var>m</var></sub><var>q</var>, <var>R</var><sub><var>n</var></sub><var>k</var>⟩ = <var>q</var><sup>T</sup><var>R</var><sub><var>m</var></sub><sup>T</sup><var>R</var><sub><var>n</var></sub><var>k</var> = <var>q</var><sup>T</sup><var>R</var><sub><var>n</var>−<var>m</var></sub><var>k</var>
+  <span class="where"><var>i</var>: which pair, from 0 to <var>d</var><sub>h</sub>/2 − 1. θ<sub><var>i</var></sub>: the speed of pair <var>i</var>, in radians per token. <var>b</var>: the base (10,000 in the paper and Llama 2; 500,000 in Llama 3). <var>t</var>: the token’s position. <var>R</var><sub><var>t</var></sub>: the matrix that rotates every pair for position <var>t</var>.</span>
+</div>
+<p>The second line is the proof. Turning <var>q</var> by <var>m</var> steps and <var>k</var> by <var>n</var> steps is the same as turning only <var>k</var> by <var>n</var> − <var>m</var> steps. Only the distance is left. (<a href="p2-vectors-and-matrices.html#p2-rotation">Primer&nbsp;2</a> covers rotation matrices.)</p>
+<p>With complex numbers it is even shorter. Write a pair as <var>z</var> = <var>x</var><sub>2<var>i</var></sub> + i·<var>x</var><sub>2<var>i</var>+1</sub>. RoPE multiplies it by e<sup>i<var>t</var>θ<sub><var>i</var></sub></sup>.</p>
+<p>In Llama 3.1 8B there are 64 pairs, and the base is 500,000. One full turn takes:</p>
+<div class="table-wrap">
+<table class="data">
+  <tr><th>Pair</th><th>Speed (radians per token)</th><th>Tokens per full turn</th></tr>
+  <tr><td>0 (fastest)</td><td class="num">1</td><td class="num">6.3</td></tr>
+  <tr><td>16</td><td class="num">0.0376</td><td class="num">167</td></tr>
+  <tr><td>32</td><td class="num">0.00141</td><td class="num">4,443</td></tr>
+  <tr><td>63 (slowest)</td><td class="num">2.46 × 10<sup>−6</sup></td><td class="num">2.56 million</td></tr>
+</table>
+</div>
+<p>A bigger base makes the slow hands slower, so positions that are far apart stay easy to tell apart. Meta raised the base from 10,000 to 500,000 in Llama 3 to support longer texts.</p>
+</details>
+
+<details class="deep-dive"><summary>Go deeper: more RoPE details</summary>
+<ul>
+<li>The rotation happens after the projections and before the dot product.</li>
+<li>It costs about 6 FLOPs per pair, or roughly 400 per 128-number vector. That is tiny next to the projections. The cos and sin values form a table of <var>n</var> × <var>d</var><sub>h</sub>/2 entries, computed ahead of time or on the fly.</li>
+<li>As distance grows, the pairs drift out of step with each other. This gently favors nearby tokens. The RoFormer paper calls it long-term decay.</li>
+<li>Some models rotate only part of each head (“partial RoPE”). MLA, later in this chapter, does a version of this.</li>
+</ul>
+</details>
+
+<details class="deep-dive"><summary>Go deeper: the two pair layouts (a real source of bugs)</summary>
+<p>“Pair <var>i</var>” can mean two different things:</p>
+<ul>
+<li>Meta’s original Llama code pairs neighbors: (0,1), (2,3), and so on.</li>
+<li>Hugging Face pairs number <var>i</var> with number <var>i</var> + <var>d</var><sub>h</sub>/2: (0,64), (1,65), and so on. Its function is called <code>rotate_half</code>. Its conversion script reorders the rows of <var>W</var><sub>Q</sub> and <var>W</var><sub>K</sub> to match.</li>
+</ul>
+<p>Both are correct, as long as the weights and the code agree. llama.cpp calls them the “normal” and “NeoX” RoPE types. If you mix them up, nothing crashes. The model just writes smooth-sounding nonsense.</p>
+</details>
 </section>
 
 <section>
-<h2>Stretching the context window</h2>
+<h2 id="stretching-the-context-window">Stretching the context window</h2>
 
-<p>Llama 3 was pretrained mostly on 8,192-token sequences. Llama 3.1 supports 131,072. What goes wrong if you simply feed a RoPE model positions it never saw?</p>
+<p>Llama 3 was trained mostly on texts of 8,192 tokens. Llama 3.1 can read 131,072. What goes wrong if you just give a model much longer texts than it trained on?</p>
 
-<p>Look at the hands again. Fast pairs complete thousands of revolutions within 8K tokens, so during training they saw every possible angle; position 50,000 gives them nothing new. Slow pairs are different. Llama’s pair 63 turns only about 0.02 rad over 8,192 tokens. At position 50,000 it sits at an angle it never saw during training, and the attention scores it produces are unlike anything the model was trained on. Quality collapses: perplexity, the standard measure of how surprised the model is by real text (<a href="08-pretraining.html">Chapter 8</a>), explodes. Context extension is the craft of fixing this, mostly by changing θ<sub><var>i</var></sub>.</p>
-
+<p>Think of the clock hands again:</p>
 <ul>
-<li><strong>Position interpolation (PI, 2023).</strong> Divide every position by the stretch factor <var>s</var> = <var>L</var><sub>new</sub>/<var>L</var><sub>train</sub>. Position 50,000 at <var>s</var> = 8 behaves like 6,250: never out of range. The cost: fast pairs get squeezed too. Neighbouring tokens now differ by 1/8 of the usual angle, so fine-grained order becomes harder to read. Works after a short fine-tune, a little extra training on long text (around 1,000 steps in the paper).</li>
-<li><strong>“NTK-aware” scaling (2023).</strong> Raise the base instead: <var>b</var>′ = <var>b</var> · <var>s</var><sup><var>d</var><sub>h</sub>/(<var>d</var><sub>h</sub>−2)</sup>. The fastest pair is unchanged, the slowest is slowed by almost exactly <var>s</var>, and pairs in between are stretched by intermediate amounts. Example: <var>b</var> = 10,000, <var>s</var> = 4, <var>d</var><sub>h</sub> = 128 gives <var>b</var>′ ≈ 40,890.</li>
-<li><strong>“NTK-by-parts”.</strong> Decide per pair by comparing its wavelength λ<sub><var>i</var></sub> = 2π/θ<sub><var>i</var></sub> with the training length. Pairs with λ much shorter than <var>L</var><sub>train</sub> are left alone (they never had a problem). Pairs with λ longer than <var>L</var><sub>train</sub> are interpolated by <var>s</var>. Pairs in between are blended.</li>
-<li><strong>YaRN (2023)</strong> = NTK-by-parts plus a temperature: attention scores are multiplied by a factor slightly above 1, implemented by scaling <var>q</var> and <var>k</var> each by 0.1·ln <var>s</var> + 1 (1.208 for <var>s</var> = 8). With many more keys, softmax spreads its weight thinner; the sharper scores compensate. YaRN needed about 10× fewer fine-tuning tokens than earlier methods. DeepSeek-V3’s config uses YaRN with factor 40 to go from 4,096 to 163,840 positions; gpt-oss uses YaRN to reach 131,072.</li>
+<li><strong>Fast hands are fine.</strong> They went around thousands of times during training. They have already seen every angle.</li>
+<li><strong>Slow hands are the problem.</strong> The slowest one moved only a tiny bit during training. At position 50,000 it points somewhere the model has never seen. The attention scores become strange, and the output quality collapses.</li>
 </ul>
 
-<p><strong>Llama 3.1’s rule</strong> is an NTK-by-parts variant. Its <code>config.json</code> says <code>"rope_scaling": {"factor": 8.0, "low_freq_factor": 1.0, "high_freq_factor": 4.0, "original_max_position_embeddings": 8192, "rope_type": "llama3"}</code>. The reference implementation:</p>
-
-<pre><code><span class="c"># From Meta's Llama 3.1 reference code (comments added)</span>
-<span class="k">def</span> <span class="f">apply_scaling</span>(freqs):                       <span class="c"># freqs[i] = theta_i = 500000**(-2i/128)</span>
-    scale_factor, low_freq_factor, high_freq_factor = <span class="n">8</span>, <span class="n">1</span>, <span class="n">4</span>
-    old_context_len = <span class="n">8192</span>
-    low_freq_wavelen  = old_context_len / low_freq_factor     <span class="c"># 8192</span>
-    high_freq_wavelen = old_context_len / high_freq_factor    <span class="c"># 2048</span>
-    new_freqs = []
-    <span class="k">for</span> freq <span class="k">in</span> freqs:
-        wavelen = <span class="n">2</span> * math.pi / freq
-        <span class="k">if</span> wavelen &lt; high_freq_wavelen:   new_freqs.append(freq)                 <span class="c"># fast: keep</span>
-        <span class="k">elif</span> wavelen &gt; low_freq_wavelen:  new_freqs.append(freq / scale_factor)  <span class="c"># slow: interpolate 8x</span>
-        <span class="k">else</span>:                                                                     <span class="c"># between: blend</span>
-            smooth = (old_context_len / wavelen - low_freq_factor) / (high_freq_factor - low_freq_factor)
-            new_freqs.append((<span class="n">1</span> - smooth) * freq / scale_factor + smooth * freq)
-    <span class="k">return</span> new_freqs</code></pre>
-
-<p>Plugging in <var>b</var> = 500,000 and <var>d</var><sub>h</sub> = 128: pairs 0–28 have wavelengths under 2,048 tokens and are untouched; pairs 35–63 have wavelengths over 8,192 and are slowed 8×; the six pairs 29–34 are blended. The slowest pair’s wavelength goes from 2.56 M to 20.5 M tokens.</p>
+<p>The fix follows from this. <strong>Slow the slow hands down even more</strong>, so they stay in or near the range the model knows. Leave the fast hands alone. Then train for a short time on long texts, so the model learns to use the extra room.</p>
 
 <figure class="wide">
 <!--GEN:freq-->
@@ -1026,26 +1126,66 @@
 <line x1="610" y1="370" x2="646" y2="370" stroke="#2f6fde" stroke-width="3.5"/><text x="656" y="375" font-size="15" fill="#1d2433">Llama 3.1 rope scaling</text>
 </svg>
 <!--/GEN:freq-->
-<figcaption><span class="fig-label">Figure 5.9</span> — Wavelength (tokens per full rotation, log scale) of each of Llama 3.1’s 64 RoPE pairs. Position interpolation shifts every pair up 8×. Llama 3.1’s rule leaves the fast pairs alone, shifts only the pairs whose wavelength exceeds the original 8,192-token context, and blends a narrow band in between. Computed from the formulas above.</figcaption>
+<figcaption><span class="fig-label">Figure 5.9</span> — How many tokens each of Llama 3.1’s 64 pairs needs for one full turn (log scale). Llama 3.1 leaves the fast pairs alone, slows the slow pairs by 8×, and blends a few in between. The simpler method, position interpolation, slows every pair.</figcaption>
 </figure>
 
-<p>Changing the frequencies is only half the job. The model still has to <em>learn</em> to use long-range information, which requires training on long documents. Llama 3 extended its context in six stages from 8K to 128K using about 800 B tokens of long-context pretraining (<a href="08-pretraining.html">Chapter 8</a>). Methods like dynamic NTK can stretch a model somewhat without any training, but quality is lower.</p>
+<details class="deep-dive"><summary>Go deeper: four ways to stretch RoPE (PI, NTK, YaRN)</summary>
+<p>Call the stretch factor <var>s</var>. It is the new length divided by the training length.</p>
+<ul>
+<li><strong>Position interpolation (PI, 2023).</strong> Divide every position by <var>s</var>. With <var>s</var> = 8, position 50,000 acts like 6,250, which is in range. The downside is that the fast hands slow down too, so the order of nearby words gets harder to read. It works after a little extra training (around 1,000 steps in the paper).</li>
+<li><strong>“NTK-aware” scaling (2023).</strong> Raise the base instead: <var>b</var>′ = <var>b</var> · <var>s</var><sup><var>d</var><sub>h</sub>/(<var>d</var><sub>h</sub>−2)</sup>. The fastest hand stays the same, the slowest slows by almost exactly <var>s</var>, and the others fall in between. Example: <var>b</var> = 10,000, <var>s</var> = 4 and <var>d</var><sub>h</sub> = 128 give <var>b</var>′ ≈ 40,890.</li>
+<li><strong>“NTK-by-parts”.</strong> Decide for each pair. If a full turn is much shorter than the training length, leave the pair alone. If it is longer, slow it by <var>s</var>. In between, blend.</li>
+<li><strong>YaRN (2023).</strong> NTK-by-parts, plus slightly larger attention scores. With many more tokens to look at, softmax spreads its weight too thin, and larger scores fix that. YaRN scales <var>q</var> and <var>k</var> each by 0.1·ln <var>s</var> + 1, which is 1.208 for <var>s</var> = 8. It needed about 10× fewer training tokens than earlier methods.</li>
+</ul>
+<p>DeepSeek-V3 uses YaRN with a factor of 40, to go from 4,096 to 163,840 positions. gpt-oss uses it to reach 131,072.</p>
+</details>
 
-<aside class="callout key"><div class="callout-title">Key takeaway</div><p>RoPE encodes position by rotating dimension pairs at geometrically spaced speeds, so scores depend on relative distance. Context extension mostly means slowing the slow pairs (the only ones that would see new angles) while leaving the fast ones alone, then training briefly on long text.</p></aside>
+<details class="deep-dive"><summary>Go deeper: Llama 3.1’s exact rule, in code</summary>
+<p>Llama 3.1 uses a version of NTK-by-parts. Its <code>config.json</code> says <code>"rope_scaling": {"factor": 8.0, "low_freq_factor": 1.0, "high_freq_factor": 4.0, "original_max_position_embeddings": 8192, "rope_type": "llama3"}</code>. Here is the reference code:</p>
+<pre><code><span class="c"># From Meta's Llama 3.1 reference code (comments added)</span>
+<span class="k">def</span> <span class="f">apply_scaling</span>(freqs):                       <span class="c"># freqs[i] = theta_i = 500000**(-2i/128)</span>
+    scale_factor, low_freq_factor, high_freq_factor = <span class="n">8</span>, <span class="n">1</span>, <span class="n">4</span>
+    old_context_len = <span class="n">8192</span>
+    low_freq_wavelen  = old_context_len / low_freq_factor     <span class="c"># 8192</span>
+    high_freq_wavelen = old_context_len / high_freq_factor    <span class="c"># 2048</span>
+    new_freqs = []
+    <span class="k">for</span> freq <span class="k">in</span> freqs:
+        wavelen = <span class="n">2</span> * math.pi / freq
+        <span class="k">if</span> wavelen &lt; high_freq_wavelen:   new_freqs.append(freq)                 <span class="c"># fast: keep</span>
+        <span class="k">elif</span> wavelen &gt; low_freq_wavelen:  new_freqs.append(freq / scale_factor)  <span class="c"># slow: interpolate 8x</span>
+        <span class="k">else</span>:                                                                     <span class="c"># between: blend</span>
+            smooth = (old_context_len / wavelen - low_freq_factor) / (high_freq_factor - low_freq_factor)
+            new_freqs.append((<span class="n">1</span> - smooth) * freq / scale_factor + smooth * freq)
+    <span class="k">return</span> new_freqs</code></pre>
+<p>With a base of 500,000 and a head size of 128, this means:</p>
+<ul>
+<li>Pairs 0–28 turn fully in under 2,048 tokens. They are left alone.</li>
+<li>Pairs 29–34 are blended.</li>
+<li>Pairs 35–63 need more than 8,192 tokens for a full turn. They are slowed 8×.</li>
+</ul>
+<p>The slowest pair goes from 2.56 M to 20.5 M tokens per turn. For comparison, it turned only about 0.02 radians over the original 8,192 tokens.</p>
+<p>New speeds are only half of the job. The model must also learn to use far-away text. Llama 3 grew its context from 8K to 128K in six stages, with about 800 B tokens of long-context training (<a href="08-pretraining.html">Chapter 8</a>). Methods like dynamic NTK can stretch a model a bit with no training, but the quality is lower.</p>
+<p>To measure quality here, people use <em>perplexity</em>: how surprised the model is by real text. Lower is better (<a href="08-pretraining.html">Chapter 8</a>). Without any fix, it explodes at positions far beyond the training length.</p>
+</details>
+
+<aside class="callout key"><div class="callout-title">In short</div><p>RoPE turns position into rotation, so scores depend on distance. To read longer texts, slow down the slow hands, leave the fast ones alone, and train a little on long texts.</p></aside>
 </section>
 
 <section>
-<h2>The n² problem: cost at prefill and decode</h2>
+<h2 id="the-n-problem-cost-at-prefill-and-decode">The n² problem: cost at prefill and decode</h2>
 
-<p>A model handles a request in two phases (<a href="11-inference.html">Chapter 11</a>). <strong>Prefill</strong> runs the whole prompt through the model in one pass. <strong>Decode</strong> then generates the answer one token per step. Attention costs very different amounts in the two.</p>
+<p>A model works in two phases (<a href="11-inference.html">Chapter 11</a>):</p>
+<ul>
+<li><strong>Prefill</strong>: read the whole prompt in one pass.</li>
+<li><strong>Decode</strong>: write the answer, one token at a time.</li>
+</ul>
+<p>Attention costs very different amounts in the two.</p>
 
-<p>In prefill, every query meets every earlier key. Double the context and each token has twice as many keys to score, and there are twice as many tokens doing it: four times the work. This quadratic term is the defining cost of attention.</p>
+<h3>Prefill: double the prompt, four times the work</h3>
 
-<h3>Counting FLOPs</h3>
+<p>In prefill, every token looks at every earlier token. If you double the prompt, there are twice as many tokens looking, and each has twice as many tokens to look at. That makes four times the work. With <var>n</var> tokens, the cost grows with <var>n</var>².</p>
 
-<p>Per layer, for <var>n</var> tokens: <var>QK</var><sup>T</sup> costs 2·<var>n</var>²·<var>d</var><sub>h</sub> per head, and <var>AV</var> the same. Over <var>h</var> heads with <var>h</var>·<var>d</var><sub>h</sub> = <var>d</var>, that is 4·<var>n</var>²·<var>d</var> for the full square (O(<var>n</var>²·<var>d</var>) in big-O terms), or about 2·<var>n</var>²·<var>d</var> if the kernel skips the masked half. Seen per token, a token at position <var>t</var> scores <var>t</var> keys, so it costs about <strong>4·<var>L</var>·<var>d</var>·<var>t</var> FLOPs</strong> across all layers, on top of the ≈ 2<var>N</var> FLOPs of the weight matmuls.</p>
-
-<p>For Llama 3.1 8B (<var>L</var> = 32, <var>d</var> = 4,096): a token at position 8,192 needs 4 × 32 × 4,096 × 8,192 ≈ 4.3 GFLOP of attention, about a quarter of the 16 GFLOP for weights. At position 131,072 it needs 68.7 GFLOP, more than four times the weights. The two are equal at <var>t</var> = <var>N</var>/(2·<var>L</var>·<var>d</var>) ≈ 30,600 (<a href="06-transformer.html">Chapter 6</a> refines this to ≈ 28,600 by not counting the embedding lookup, which does no math). Below that, the weights dominate; above it, attention does.</p>
+<p>For short prompts you hardly notice. For long ones it takes over:</p>
 
 <figure class="stepper fig-n2" data-steps="5" data-interval="2600">
 <!--GEN:n2-->
@@ -1066,33 +1206,48 @@
 </svg>
 <!--/GEN:n2-->
   <div class="step-captions">
-    <p data-step-only="1"><b>n = 1,024.</b> The score matrix is a speck. Attention is about 2% of prefill compute.</p>
-    <p data-step-only="2"><b>n = 4,096.</b> 4× the tokens, 16× the score matrix. Still small next to the weights.</p>
-    <p data-step-only="3"><b>n = 16,384.</b> A fifth of all prefill FLOPs. One head’s scores, if stored, are half a gigabyte.</p>
-    <p data-step-only="4"><b>n = 65,536.</b> Attention now costs more than all weight matmuls combined.</p>
-    <p data-step-only="5"><b>n = 131,072.</b> Two thirds of the work is attention. Storing one head’s scores would take 34 GB, almost half an H100.</p>
+    <p data-step-only="1"><b>n = 1,024.</b> The score table is a tiny dot. Attention is about 2% of the work.</p>
+    <p data-step-only="2"><b>n = 4,096.</b> 4× the tokens, 16× the score table. Still small.</p>
+    <p data-step-only="3"><b>n = 16,384.</b> Now a fifth of the work. The scores of one head would fill half a gigabyte.</p>
+    <p data-step-only="4"><b>n = 65,536.</b> Attention now costs more than everything else together.</p>
+    <p data-step-only="5"><b>n = 131,072.</b> Two thirds of the work is attention. The scores of one head would take 34 GB, almost half of an H100’s memory.</p>
   </div>
-  <figcaption><span class="fig-label">Figure 5.10</span> — Quadratic growth. Left: one head’s <var>n</var> × <var>n</var> score matrix, drawn to scale inside a 131,072-token frame. Right: total prefill FLOPs for Llama 3.1 8B, weights (2·<var>N</var>·<var>n</var>) vs attention (≈ 2·<var>L</var>·<var>d</var>·<var>n</var>², causal). Bars share one scale.</figcaption>
+  <figcaption><span class="fig-label">Figure 5.10</span> — How attention grows with prompt length in Llama 3.1 8B. Left: the score table of one head, drawn to scale. Right: the work for prefill, split into attention and all other matrix math.</figcaption>
 </figure>
 
-<h3>Memory: the score matrix that must not exist</h3>
+<p>There is a memory problem too. One score table has <var>n</var>² cells. At 131,072 tokens, a single head would need 34 GB. Good GPU code avoids this by never storing the table. It computes a small tile, uses it, and throws it away. This is FlashAttention (<a href="15-serving.html">Chapter 15</a>). The work still grows with <var>n</var>², but the memory problem is gone.</p>
 
-<p>Materializing <var>S</var> takes <var>n</var>² numbers per head per layer. At <var>n</var> = 8,192 in BF16 that is 134 MB per head, or 4.3 GB per layer for 32 heads. At 131,072 tokens it is 34 GB for a single head. A naive implementation runs out of memory long before it runs out of compute. This is why real kernels never store <var>S</var>: FlashAttention, mentioned above, needs only O(<var>n</var>) extra memory (<a href="15-serving.html">Chapter 15</a>). The FLOPs stay quadratic; only the memory problem is solved. Long-context training additionally splits the sequence across GPUs (ring/context parallelism, <a href="08-pretraining.html">Chapter 8</a>).</p>
-
+<details class="deep-dive"><summary>Go deeper: counting the FLOPs</summary>
+<p>Here <var>n</var> is the number of tokens, <var>d</var> the model width, <var>L</var> the number of layers and <var>N</var> the number of parameters.</p>
+<ul>
+<li>Scoring costs 2·<var>n</var>²·<var>d</var><sub>h</sub> per head, and mixing the values costs the same.</li>
+<li>All heads together have width <var>d</var>. So one layer costs 4·<var>n</var>²·<var>d</var>, or about 2·<var>n</var>²·<var>d</var> if the code skips the masked half.</li>
+<li>Per token, a token at position <var>t</var> looks at <var>t</var> keys. Over all layers this costs about <strong>4·<var>L</var>·<var>d</var>·<var>t</var> FLOPs</strong>. The normal matrix math adds about 2<var>N</var> FLOPs.</li>
+</ul>
+<p>For Llama 3.1 8B (<var>L</var> = 32, <var>d</var> = 4,096):</p>
+<ul>
+<li>At position 8,192, attention needs 4 × 32 × 4,096 × 8,192 ≈ 4.3 GFLOP. The weights need 16 GFLOP, about four times as much.</li>
+<li>At position 131,072, attention needs 68.7 GFLOP. That is more than four times the weights.</li>
+<li>The two are equal at <var>t</var> = <var>N</var>/(2·<var>L</var>·<var>d</var>) ≈ 30,600. <a href="06-transformer.html">Chapter 6</a> refines this to ≈ 28,600, because the embedding lookup does no math.</li>
+</ul>
 <div class="table-wrap">
 <table class="data">
-  <tr><th>Prompt length n</th><th class="num">weight FLOPs 2·N·n</th><th class="num">attention FLOPs ≈ 2·L·d·n²</th><th class="num">attention share</th><th class="num">one head’s S (BF16)</th></tr>
+  <tr><th>Prompt length n</th><th class="num">weight FLOPs 2·N·n</th><th class="num">attention FLOPs ≈ 2·L·d·n²</th><th class="num">attention share</th><th class="num">one head’s scores (BF16)</th></tr>
   <tr><td>1,024</td><td class="num">16.4 T</td><td class="num">0.27 T</td><td class="num">1.6%</td><td class="num">2.1 MB</td></tr>
   <tr><td>8,192</td><td class="num">131.6 T</td><td class="num">17.6 T</td><td class="num">11.8%</td><td class="num">134 MB</td></tr>
   <tr><td>32,768</td><td class="num">526.3 T</td><td class="num">281.5 T</td><td class="num">34.8%</td><td class="num">2.1 GB</td></tr>
   <tr><td>131,072</td><td class="num">2,105 T</td><td class="num">4,504 T</td><td class="num">68.1%</td><td class="num">34.4 GB</td></tr>
 </table>
 </div>
-<p class="small muted">Llama 3.1 8B prefill, causal attention counted as half the square. Weight FLOPs use the 2<var>N</var> shorthand, which overcounts by about 6.5% (<a href="06-transformer.html">Chapter 6</a>). At 50% of an H100’s 989 TFLOP/s peak, the 131,072-token prompt needs about 13 s of compute; the 8,192-token prompt about 0.3 s. Prefill timing in practice is <a href="11-inference.html">Chapter 11</a>’s topic.</p>
+<p>The 2<var>N</var> shortcut counts about 6.5% too much (<a href="06-transformer.html">Chapter 6</a>). At 50% of an H100’s peak of 989 TFLOP/s, the 131,072-token prompt needs about 13 s of compute. The 8,192-token prompt needs about 0.3 s. <a href="11-inference.html">Chapter 11</a> covers real timings.</p>
+<p>If you did store the scores in BF16, 8,192 tokens would need 134 MB per head, or 4.3 GB per layer for 32 heads. FlashAttention needs only O(<var>n</var>) extra memory. Training on very long texts also splits the sequence across several GPUs, which is called ring or context parallelism (<a href="08-pretraining.html">Chapter 8</a>).</p>
+</details>
 
 <h3>Decode: one query row</h3>
 
-<p>Generation is different. After the prompt has been processed, each step adds <em>one</em> token. Its query is a single row, 1 × <var>d</var><sub>h</sub> per head. The keys and values of all earlier tokens were already computed and kept in the KV cache (<a href="12-kv-cache.html">Chapter 12</a>). So a decode step computes one row of the score matrix, not a whole matrix: 2·<var>d</var><sub>h</sub>·<var>t</var> FLOPs for the scores and 2·<var>d</var><sub>h</sub>·<var>t</var> for the weighted sum, per head. The per-step cost grows linearly with the context length <var>t</var>, and generating many tokens is quadratic overall.</p>
+<p>Writing the answer is different. Each step adds just <em>one</em> token, so there is only one query. The keys and values of all earlier tokens are already saved in the KV cache (<a href="12-kv-cache.html">Chapter 12</a>).</p>
+
+<p>So a decode step computes one row of the score table, not the whole table. The longer the text so far, the longer that row. Double the context, and the attention part of each step costs twice as much, not four times.</p>
 
 <figure>
 <svg viewBox="0 0 1000 430" role="img" aria-label="Animated decode step: the new token's k and v are appended to the cache, its single query row is scored against every cached key, the weights mix every cached value row into one output row.">
@@ -1150,23 +1305,36 @@
   <text x="30" y="392" font-size="15" fill="#1d2433">Per head: 2&#183;d&#8341;&#183;t FLOPs to score + 2&#183;d&#8341;&#183;t to mix, and every cached k and v row is read from memory once.</text>
   <text x="30" y="416" font-size="15" fill="#687084">Prefill: Q has n rows (matrix &#215; matrix). Decode: q has 1 row (vector &#215; matrix). Weights are illustrative.</text>
 </svg>
-<figcaption><span class="fig-label">Figure 5.11</span> — Decode-time attention (animated). The new token’s key and value are appended to the cache, its single query row sweeps over all cached keys, and the resulting weights blend all cached values into one output row. Nothing about earlier tokens is recomputed.</figcaption>
+<figcaption><span class="fig-label">Figure 5.11</span> — Attention while writing. The new token’s single query is compared with all saved keys, and the saved values are mixed into one output. Its own key and value are added to the cache first. Nothing about earlier tokens is computed again.</figcaption>
 </figure>
 
-<aside class="callout deep"><div class="callout-title">Low-level: decode attention is memory-bound</div>
-<p>In a decode step, each cached key (a <var>d</var><sub>h</sub>-vector, 2·<var>d</var><sub>h</sub> bytes in BF16) is loaded once and used by the <var>g</var> query heads that share it (the group size, next section), one multiply-add per element each. That is an arithmetic intensity of about <strong><var>g</var> FLOPs/byte</strong>; values work out the same. For Llama 3.1 8B, <var>g</var> = 4, against an H100 ridge point of about 295 FLOPs/byte (<a href="02-numbers-and-hardware.html">Chapter 2</a>), so the speed is set by how fast the cache streams out of HBM. Batching does not help, because every sequence reads its own cache (<a href="11-inference.html">Chapter 11</a> works this out on the roofline). The only levers are fewer bytes per cached token (GQA, MLA, KV quantization) and fewer cached tokens read (sliding windows, sparse attention). Most of the variants in the rest of this chapter pull one of these two levers.</p></aside>
+<p>In this phase the slow part is not the math. It is <strong>reading the cache from memory</strong>. The GPU can multiply numbers far faster than it can fetch them. So there are only two ways to speed it up:</p>
+<ul>
+<li>make each saved token smaller, or</li>
+<li>read fewer saved tokens.</li>
+</ul>
+<p>The next two sections cover one each.</p>
+
+<details class="deep-dive"><summary>Go deeper: why decode attention is limited by memory</summary>
+<p>For the scores, one decode step costs 2·<var>d</var><sub>h</sub>·<var>t</var> FLOPs per head. The mix costs the same again. One step grows in a straight line with <var>t</var>, but the total for writing many tokens is still quadratic.</p>
+<p>Now compare math with memory. Each saved key takes 2·<var>d</var><sub>h</sub> bytes in BF16. It is loaded once and used by the <var>g</var> query heads that share it (next section). Each use costs one multiply and one add per number. That gives about <strong><var>g</var> FLOPs per byte</strong>. Values work out the same.</p>
+<p>For Llama 3.1 8B, <var>g</var> = 4. An H100 needs about 295 FLOPs per byte to keep its math units busy (<a href="02-numbers-and-hardware.html">Chapter 2</a>). So the math units mostly wait for memory.</p>
+<p>Batching does not help here, because every sequence has its own cache to read (<a href="11-inference.html">Chapter 11</a>). Storing the cache in fewer bits, called KV quantization, does help. It is one more way to make each saved token smaller.</p>
+</details>
 </section>
 
 <section>
-<h2>Sharing keys and values: MHA, MQA, GQA, MLA</h2>
+<h2 id="sharing-keys-and-values-mha-mqa-gqa-mla">Sharing keys and values: MHA, MQA, GQA, MLA</h2>
 
-<p>Queries are used once and thrown away. Keys and values are stored for every past token and re-read at every decode step. So the number and size of key/value heads, not query heads, decides how much memory the cache takes and how many bytes each step must stream. The variants below keep all the query heads and change only the key/value side.</p>
+<p>A query is used once and thrown away. Keys and values are different. They are saved for every past token and read again at every step. So to save memory, we shrink the keys and values and keep all the query heads.</p>
+
+<p>There are four common designs:</p>
 
 <ul>
-<li><strong>MHA (multi-head attention).</strong> The original: every query head has its own key and value head, <var>h</var><sub>kv</sub> = <var>h</var>. Llama 2 7B used it with 32 of each.</li>
-<li><strong>MQA (multi-query attention, Shazeer 2019).</strong> All query heads share a single key head and a single value head, <var>h</var><sub>kv</sub> = 1. The cache shrinks by a factor of <var>h</var>. Fast, but with some quality loss. PaLM used it.</li>
-<li><strong>GQA (grouped-query attention, Ainslie et al. 2023).</strong> The middle ground: query heads are split into <var>h</var><sub>kv</sub> groups, and each group shares one key/value head. Query head <var>j</var> reads KV head ⌊<var>j</var>/<var>g</var>⌋, where <var>g</var> = <var>h</var>/<var>h</var><sub>kv</sub>. Llama 3.1 8B: 32 query heads, 8 KV heads, <var>g</var> = 4. The GQA paper showed quality close to MHA at speed close to MQA, and that an existing MHA checkpoint can be converted with about 5% of the original pretraining compute.</li>
-<li><strong>MLA (multi-head latent attention, DeepSeek-V2, 2024).</strong> Instead of sharing heads, <em>compress</em>: store one small latent vector per token and reconstruct every head’s keys and values from it with learned up-projections. Detailed below.</li>
+<li><strong>MHA (multi-head attention).</strong> The original. Every query head has its own keys and values, so the cache is the biggest. Llama 2 7B uses it, with 32 of each.</li>
+<li><strong>MQA (multi-query attention, 2019).</strong> All query heads share one set of keys and values. With 32 heads, the cache is 32 times smaller. It is fast, but some quality is lost. PaLM used it.</li>
+<li><strong>GQA (grouped-query attention, 2023).</strong> The middle way. Small groups of query heads share one set. Llama 3.1 8B has 32 query heads and 8 key/value heads, so 4 query heads share each one. In the GQA paper, quality was close to MHA and speed was close to MQA.</li>
+<li><strong>MLA (multi-head latent attention, DeepSeek-V2, 2024).</strong> Do not share, <em>compress</em>. Save one small summary per token, and rebuild every head’s keys and values from it.</li>
 </ul>
 
 <figure class="wide">
@@ -1235,19 +1403,23 @@
     <text x="125" y="380">8,192 values/token/layer</text><text x="375" y="380">2,048 values</text><text x="625" y="380">256 values</text><text x="875" y="380">576 values</text>
   </g>
 </svg>
-<figcaption><span class="fig-label">Figure 5.12</span> — Which query heads share keys and values. Eight query heads are drawn per panel. The last two rows give the numbers cached per token per layer, using Llama-style h = 32, d<sub>h</sub> = 128 for the first three panels and DeepSeek-V3’s d<sub>c</sub> = 512, d<sub>R</sub> = 64 for MLA. What those numbers mean in bytes and GPU memory is <a href="12-kv-cache.html">Chapter 12</a>’s subject.</figcaption>
+<figcaption><span class="fig-label">Figure 5.12</span> — Which query heads share keys and values. Eight query heads are drawn per panel. The bottom rows show how many numbers are saved per token per layer. They use Llama-style sizes (32 heads of 128) for the first three panels, and DeepSeek-V3’s sizes for MLA. <a href="12-kv-cache.html">Chapter 12</a> turns these into gigabytes.</figcaption>
 </figure>
 
-<h3>GQA in practice</h3>
+<details class="deep-dive"><summary>Go deeper: GQA in practice</summary>
+<p>Write <var>h</var> for the number of query heads and <var>h</var><sub>kv</sub> for the number of key/value heads. The group size is <var>g</var> = <var>h</var>/<var>h</var><sub>kv</sub>. Query head <var>j</var> uses key/value head ⌊<var>j</var>/<var>g</var>⌋. MHA is the case <var>h</var><sub>kv</sub> = <var>h</var>, and MQA is the case <var>h</var><sub>kv</sub> = 1.</p>
+<p>GQA also makes the matrices smaller. In Llama 3.1 8B, <var>W</var><sub>K</sub> and <var>W</var><sub>V</sub> are 4,096 × 1,024 instead of 4,096 × 4,096. They have 4.2 M parameters each, while <var>W</var><sub>Q</sub> has 16.8 M. The tensors are <var>Q</var>: (<var>B</var>, 32, <var>n</var>, 128) and <var>K</var>, <var>V</var>: (<var>B</var>, 8, <var>n</var>, 128).</p>
+<p>The simple way to run GQA is to copy each key and value 4 times, so there are 32 again. Hugging Face’s <code>repeat_kv</code> does this. It works, but it throws away the memory-speed gain. Good code never copies. It computes the head index as <code>q_head // 4</code>. Better still, it stacks the 4 query heads that share a key head into one small matrix. Then four 1 × 128 products become one 4 × 128 product, and each key is loaded only once. This is where the <var>g</var> FLOPs per byte come from.</p>
+<p>The GQA paper also showed that you can convert a finished MHA model, using about 5% of the original training compute.</p>
+</details>
 
-<p>GQA shrinks the key/value projections. In Llama 3.1 8B, <var>W</var><sub>K</sub> and <var>W</var><sub>V</sub> are 4,096 × 1,024 (8 heads × 128) instead of 4,096 × 4,096, which is why they have 4.2 M parameters each while <var>W</var><sub>Q</sub> has 16.8 M. Tensors are <var>Q</var>: (<var>B</var>, 32, <var>n</var>, 128) and <var>K</var>, <var>V</var>: (<var>B</var>, 8, <var>n</var>, 128).</p>
-
-<p>The simple implementation (Hugging Face’s <code>repeat_kv</code>) expands <var>K</var> and <var>V</var> to 32 heads before attention. That works but copies data, and it throws away the bandwidth saving. Good kernels never copy. They compute the KV head index as <code>q_head // 4</code>, or better, stack the 4 query heads that share a KV head into the rows of one small matrix. At decode that turns four 1 × 128 vector-times-matrix products into one 4 × 128 matrix-times-matrix product that loads each key once. This is where the <var>g</var> FLOPs/byte from the previous section comes from.</p>
-
-<h3>MLA: compress instead of share</h3>
-
-<p>DeepSeek’s MLA keeps 128 full query heads but caches far less than even GQA would. For each token, the hidden vector <var>h</var><sub><var>t</var></sub> (<var>d</var> = 7,168 in DeepSeek-V3) is projected <em>down</em> to a latent <var>c</var><sub><var>t</var></sub> of only 512 numbers. Per-head keys and values are produced from that latent by learned <em>up</em>-projections, so heads still get different keys and values, but all of them are derived from 512 shared numbers (a low-rank factorization: <a href="p2-vectors-and-matrices.html#p2-rank">Primer&nbsp;2</a>). Only the latent is cached.</p>
-
+<details class="deep-dive"><summary>Go deeper: how MLA compresses keys and values</summary>
+<p>In DeepSeek-V3, each token is a vector <var>h</var><sub><var>t</var></sub> of 7,168 numbers, and there are 128 heads. MLA works in two steps:</p>
+<ol>
+<li><strong>Compress.</strong> Turn the token vector into a small summary <var>c</var><sub><var>t</var></sub> of only 512 numbers. Save just that.</li>
+<li><strong>Rebuild.</strong> Each head has its own learned matrices that turn the summary back into a key and a value.</li>
+</ol>
+<p>So heads still get different keys and values, but all of them come from the same 512 numbers. This is a low-rank factorization (<a href="p2-vectors-and-matrices.html#p2-rank">Primer&nbsp;2</a>).</p>
 <div class="formula">
   <var>c</var><sub><var>t</var></sub> = <var>W</var><sup>DKV</sup><var>h</var><sub><var>t</var></sub>, &nbsp;
   <var>k</var><sup>C</sup><sub><var>t</var>,<var>i</var></sub> = <var>W</var><sup>UK</sup><sub><var>i</var></sub><var>c</var><sub><var>t</var></sub>, &nbsp;
@@ -1255,8 +1427,9 @@
   <var>k</var><sup>R</sup><sub><var>t</var></sub> = RoPE(<var>W</var><sup>KR</sup><var>h</var><sub><var>t</var></sub>)
   <br>
   score<sub><var>i</var></sub>(<var>m</var>, <var>n</var>) = (<var>q</var><sup>C</sup><sub><var>m</var>,<var>i</var></sub>·<var>k</var><sup>C</sup><sub><var>n</var>,<var>i</var></sub> + <var>q</var><sup>R</sup><sub><var>m</var>,<var>i</var></sub>·<var>k</var><sup>R</sup><sub><var>n</var></sub>) / √(128 + 64)
-  <span class="where"><var>c</var><sub><var>t</var></sub> ∈ ℝ<sup>512</sup>: the cached latent (DeepSeek’s “KV compression dimension” <var>d</var><sub>c</sub>). <var>W</var><sup>UK</sup><sub><var>i</var></sub>, <var>W</var><sup>UV</sup><sub><var>i</var></sub>: head <var>i</var>’s up-projections, 128 × 512 each. <var>k</var><sup>R</sup><sub><var>t</var></sub> ∈ ℝ<sup>64</sup>: a small extra key that carries RoPE, shared by all heads and also cached. Queries are built the same way from a separate 1,536-dim latent, with a 128-dim content part <var>q</var><sup>C</sup> and a 64-dim RoPE part <var>q</var><sup>R</sup> per head. Values from DeepSeek-V3’s <code>config.json</code>: <code>kv_lora_rank</code> 512, <code>q_lora_rank</code> 1536, <code>qk_nope_head_dim</code> 128, <code>qk_rope_head_dim</code> 64, <code>v_head_dim</code> 128, 128 heads.</span>
+  <span class="where"><var>c</var><sub><var>t</var></sub>: the saved summary, 512 numbers. <var>W</var><sup>UK</sup><sub><var>i</var></sub>, <var>W</var><sup>UV</sup><sub><var>i</var></sub>: the matrices of head <var>i</var> that rebuild its key and value, 128 × 512 each. <var>k</var><sup>R</sup><sub><var>t</var></sub>: a small extra key of 64 numbers that carries the position. All heads share it, and it is saved too. Queries are built in a similar way from a 1,536-number summary, with a 128-number content part <var>q</var><sup>C</sup> and a 64-number position part <var>q</var><sup>R</sup> per head. In DeepSeek-V3’s <code>config.json</code>: <code>kv_lora_rank</code> 512, <code>q_lora_rank</code> 1536, <code>qk_nope_head_dim</code> 128, <code>qk_rope_head_dim</code> 64, <code>v_head_dim</code> 128.</span>
 </div>
+</details>
 
 <figure class="wide">
 <svg viewBox="0 0 1000 430" role="img" aria-label="MLA data flow: the token vector is compressed to a 512-dim latent and a 64-dim RoPE key, which are cached; per-head keys and values are reconstructed by up-projections; queries are built from a 1536-dim latent.">
@@ -1312,43 +1485,52 @@
   <text x="30" y="396" font-size="15" fill="#1d2433">Cached per token per layer: c_KV (512) + k&#7487; (64) = 576 numbers, versus 2 &#215; 128 &#215; 128 = 32,768 for full MHA with 128 heads.</text>
   <text x="30" y="420" font-size="15" fill="#687084">At inference W_UK is folded into the query side and W_UV into W_O, so attention runs directly on the cached latents.</text>
 </svg>
-<figcaption><span class="fig-label">Figure 5.13</span> — MLA as in DeepSeek-V3. Teal = what is cached. Keys and values are low-rank reconstructions from a shared 512-dim latent; position enters only through a separate 64-dim RoPE channel (“decoupled RoPE”).</figcaption>
+<figcaption><span class="fig-label">Figure 5.13</span> — MLA in DeepSeek-V3. Teal marks what is saved: a 512-number summary, plus 64 numbers for position. Keys and values are rebuilt from the summary.</figcaption>
 </figure>
 
-<p><strong>The absorption trick.</strong> Reconstructing 128 heads of keys from every cached latent at every step would be expensive. But matrix products can be regrouped: <var>q</var><sup>C</sup>·<var>k</var><sup>C</sup> = <var>q</var><sup>C T</sup>(<var>W</var><sup>UK</sup><sub><var>i</var></sub><var>c</var>) = (<var>W</var><sup>UK T</sup><sub><var>i</var></sub><var>q</var><sup>C</sup>)<sup>T</sup><var>c</var>. Multiply the query by <var>W</var><sup>UK T</sup> once, and it can be dotted directly with the 512-dim cached latents. Likewise <var>W</var><sup>UV</sup> folds into <var>W</var><sub>O</sub>. After absorption, decode-time MLA looks like MQA with one 576-dim key (latent plus RoPE key) and one 512-dim value shared by all 128 heads, with each head seeing it through its own learned projection.</p>
-
-<p><strong>Why the RoPE part has to be separate.</strong> RoPE inserts a position-dependent rotation between query and key: <var>q</var><sup>T</sup><var>R</var><sub><var>n</var>−<var>m</var></sub><var>W</var><sup>UK</sup><var>c</var>. The rotation depends on which key is being scored, so <var>W</var><sup>UK</sup> can no longer be folded into the query once for all keys. DeepSeek’s fix is to keep the compressed part position-free and carry position in a separate 64-dim query/key pair that is rotated normally and not compressed.</p>
-
-<p><strong>The hardware consequence.</strong> With absorption, each decode step reads 576 cached numbers per token per layer and uses them for all 128 heads: about 2 × 128 × (576 + 512) FLOPs per 1,152 bytes, roughly 240 FLOPs/byte, close to the H100’s ridge point. Decode attention goes from deeply memory-bound (GQA: <var>g</var> = 4) to nearly balanced. This is a big part of why DeepSeek-style models serve long contexts cheaply. The cache-size comparison is in <a href="12-kv-cache.html">Chapter 12</a>.</p>
+<details class="deep-dive"><summary>Go deeper: the absorption trick, and why MLA is fast</summary>
+<p><strong>The absorption trick.</strong> Rebuilding the keys of 128 heads for every saved token at every step would be slow. But we can change the order of the multiplications: <var>q</var><sup>C</sup>·<var>k</var><sup>C</sup> = <var>q</var><sup>C T</sup>(<var>W</var><sup>UK</sup><sub><var>i</var></sub><var>c</var>) = (<var>W</var><sup>UK T</sup><sub><var>i</var></sub><var>q</var><sup>C</sup>)<sup>T</sup><var>c</var>. In words: change the query once, then compare it directly with the saved summaries. No keys are rebuilt. <var>W</var><sup>UV</sup> can be folded into <var>W</var><sub>O</sub> in the same way.</p>
+<p>After this trick, MLA looks like MQA. All 128 heads share one 576-number key (512 + 64) and one 512-number value, and each head sees them through its own learned matrices.</p>
+<p><strong>Why position needs its own part.</strong> RoPE puts a rotation between query and key: <var>q</var><sup>T</sup><var>R</var><sub><var>n</var>−<var>m</var></sub><var>W</var><sup>UK</sup><var>c</var>. The rotation is different for every key, so we can no longer change the query just once. DeepSeek’s answer is to keep position out of the compressed part. A separate 64-number query and key carry it. They are rotated as usual and not compressed. This is called decoupled RoPE.</p>
+<p><strong>What it means for speed.</strong> Each step reads 576 saved numbers per token per layer and uses them for all 128 heads. That is about 2 × 128 × (576 + 512) FLOPs per 1,152 bytes, or roughly 240 FLOPs per byte. GQA has only 4. MLA is close to what an H100 needs to keep its math units busy. This is a big part of why DeepSeek models handle long texts cheaply. <a href="12-kv-cache.html">Chapter 12</a> compares the cache sizes.</p>
+</details>
 </section>
 
 <section>
-<h2>Local, sparse and sink attention</h2>
+<h2 id="local-sparse-and-sink-attention">Local, sparse and sink attention</h2>
 
-<p>The variants above make each cached token cheaper. The next family reads fewer cached tokens.</p>
+<p>The last section made each saved token smaller. This one covers the other option: read fewer of them.</p>
 
 <h3>Sliding windows and local/global layers</h3>
 
-<p>In <strong>sliding-window attention</strong>, each token attends only to the previous <var>W</var> tokens. Cost per token is O(<var>W</var>) instead of O(<var>t</var>), and the cache for that layer never holds more than <var>W</var> entries. Information can still travel further than <var>W</var>: each layer moves it up to <var>W</var> positions, so after <var>k</var> layers it can have come from <var>k</var>·<var>W</var> tokens back. Mistral 7B used <var>W</var> = 4,096 in all 32 layers, a theoretical reach of about 131K tokens. In practice, information relayed through many hops gets weaker, so modern models mix local layers with full (“global”) ones:</p>
+<p>With <strong>sliding-window attention</strong>, a token looks only at a fixed number of recent tokens, for example the last 4,096. The cost per token stops growing, and so does the cache.</p>
 
-<ul>
-<li><strong>Gemma 2</strong> alternates 1:1, local window 4,096 and global span 8,192.</li>
-<li><strong>Gemma 3</strong> uses 5 local layers per global layer with a window of only 1,024. The report measures that all-global attention adds about 60% memory overhead from the KV cache at long context, while local-heavy layouts with a 1,024 window bring that under 15%.</li>
-<li><strong>gpt-oss</strong> alternates full layers with banded layers whose window is just 128 tokens.</li>
-</ul>
+<p>Can older facts still get through? Yes, by relay. Each layer can pass a fact forward by one window, so many layers can carry it far. But the fact gets weaker with every hop. So modern models mix two kinds of layers: cheap local ones with a window, and full (“global”) ones that see everything before them.</p>
 
-<p><strong>Sparse, content-selected attention</strong> goes further: let each query pick which keys to read. DeepSeek-V3.2’s DeepSeek Sparse Attention adds a small “lightning indexer”, a lightweight scorer that runs in FP8 with a single shared key per token, which scores all previous tokens and selects the top 2,048 for each query. The main MLA attention then runs over only those. The indexer is still quadratic, but it is much lighter than full attention, so long-context cost drops.</p>
+<p><strong>Sparse attention</strong> goes one step further. A small, cheap scorer first picks the tokens that look useful. Then real attention reads only those.</p>
+
+<details class="deep-dive"><summary>Go deeper: window sizes in real models, and DeepSeek Sparse Attention</summary>
+<div class="table-wrap">
+<table class="data">
+  <tr><th>Model</th><th>Window</th><th>Mix of local and global layers</th></tr>
+  <tr><td>Mistral 7B</td><td>4,096</td><td>All 32 layers are local. In theory it can reach about 131K tokens back.</td></tr>
+  <tr><td>Gemma 2</td><td>4,096</td><td>One local, one global (8,192)</td></tr>
+  <tr><td>Gemma 3</td><td>1,024</td><td>Five local, one global</td></tr>
+  <tr><td>gpt-oss</td><td>128</td><td>One local, one full</td></tr>
+</table>
+</div>
+<p>With a window of <var>W</var>, the cost per token is O(<var>W</var>) instead of O(<var>t</var>). After <var>k</var> layers, a fact can have come from <var>k</var>·<var>W</var> tokens back.</p>
+<p>The Gemma 3 report measured the gain at long context. With only global layers, the KV cache adds about 60% extra memory. With mostly local layers and a 1,024 window, that falls below 15%.</p>
+<p>DeepSeek-V3.2 uses <strong>DeepSeek Sparse Attention</strong>. A small “lightning indexer” scores all earlier tokens, using FP8 and one shared key per token. It keeps the best 2,048 for each query, and the main MLA attention reads only those. The indexer’s work still grows with <var>n</var>², but it is much lighter than full attention.</p>
+</details>
 
 <h3>Attention sinks</h3>
 
-<p>Softmax forces every row of weights to sum to 1. A head has no way to say “nothing here is relevant to me”. In practice, trained models solve this by dumping the unwanted weight on the first token, which every position can see. Its value vector learns to be small or harmless, so attending to it is close to a no-op. Xiao et al. (2023) called these tokens <strong>attention sinks</strong>. They found that a large share of attention in most layers goes to the first few tokens, regardless of what those tokens are.</p>
+<p>Softmax has an odd side effect. The weights in each row must add up to 1. So a head can never say “nothing here is useful to me”. It has to put its weight somewhere.</p>
 
-<p>This matters for systems. If you run sliding-window attention and evict the first tokens, quality collapses, because the heads lose the place where they park unused weight. <strong>StreamingLLM</strong> keeps the first 4 tokens plus a recent window and stays stable on streams of millions of tokens without retraining. Newer architectures build in a proper “nothing” option. gpt-oss gives each head a learned bias in the softmax denominator, so the weights may sum to less than 1:</p>
+<p>Trained models solve this in a funny way. They dump the unwanted weight on the first token, which every other token can see. The model learns to make that token’s value harmless, so looking at it does almost nothing. These dumping spots are called <strong>attention sinks</strong>.</p>
 
-<div class="formula">
-  <var>w</var><sub><var>j</var></sub> = <span class="frac"><span>e<sup><var>s</var><sub><var>j</var></sub></sup></span><span>e<sup><var>b</var></sup> + Σ<sub><var>k</var></sub> e<sup><var>s</var><sub><var>k</var></sub></sup></span></span>
-  <span class="where"><var>s</var><sub><var>j</var></sub>: the scores of the row. <var>b</var>: a learned per-head sink logit. When every <var>s</var><sub><var>j</var></sub> is much smaller than <var>b</var>, all weights approach 0 and the head outputs almost nothing. With <var>b</var> → −∞ this is ordinary softmax.</span>
-</div>
+<p>This matters in practice. If you use a sliding window and drop the first tokens, the model falls apart, because the heads lose their dumping spot. The fix is simple: always keep the first few tokens. A method called <strong>StreamingLLM</strong> does this.</p>
 
 <figure class="wide">
 <!--GEN:masks-->
@@ -1951,223 +2133,476 @@
 <rect x="601.0" y="278" width="14" height="14" fill="#7b5cd6"/><text x="623.0" y="290" font-size="15" fill="#1d2433">sink tokens</text>
 </svg>
 <!--/GEN:masks-->
-<figcaption><span class="fig-label">Figure 5.14</span> — Which keys (columns) each query (row) reads, for 12 tokens. Full causal attention reads every earlier token. A sliding window reads only the last <var>W</var>. StreamingLLM adds the first tokens as sinks. Top-k sparse attention reads a content-chosen subset (illustrative selection). Real models stack these per layer, as in Gemma 3’s five local layers per global layer.</figcaption>
+<figcaption><span class="fig-label">Figure 5.14</span> — Which earlier tokens (columns) each token (row) reads. Full attention reads all of them. A sliding window reads the last few. StreamingLLM also keeps the first tokens as sinks. Sparse attention picks useful ones (made-up picks here). The layer stack shows how Gemma 3 mixes local and global layers.</figcaption>
 </figure>
+
+<details class="deep-dive"><summary>Go deeper: StreamingLLM, and a built-in “nothing” option</summary>
+<p>Xiao et al. (2023) found and named attention sinks. In most layers, a large share of attention goes to the first few tokens, no matter what those tokens are. Their method, <strong>StreamingLLM</strong>, keeps the first 4 tokens plus a recent window. It stays stable over millions of tokens, with no retraining.</p>
+<p>Newer models build in a real “nothing” option. gpt-oss adds one learned number per head to the bottom of the softmax. Now the weights may add up to less than 1:</p>
+<div class="formula">
+  <var>w</var><sub><var>j</var></sub> = <span class="frac"><span>e<sup><var>s</var><sub><var>j</var></sub></sup></span><span>e<sup><var>b</var></sup> + Σ<sub><var>k</var></sub> e<sup><var>s</var><sub><var>k</var></sub></sup></span></span>
+  <span class="where"><var>s</var><sub><var>j</var></sub>: the scores in the row. <var>b</var>: the learned number for this head. If every score is much smaller than <var>b</var>, all weights go to 0 and the head outputs almost nothing. If <var>b</var> → −∞, this is normal softmax.</span>
+</div>
+</details>
 </section>
 
 <section>
-<h2>Beyond softmax attention: linear attention, state-space models, hybrids</h2>
+<h2 id="beyond-softmax-attention-linear-attention-state-space-models">Beyond softmax attention: linear attention, state-space models, hybrids</h2>
 
-<p>All the variants so far keep exact attention over some set of tokens and pay O(<var>t</var>) per token for it. A different line of work replaces the mechanism.</p>
+<p>Everything so far keeps a list of past tokens and looks things up in it. Another family of models drops the list. They keep a <strong>fixed-size summary</strong> of the past and update it with every new token. Linear attention and state-space models such as Mamba work this way. So did the older RNNs (<a href="p6-before-transformers.html#p6-recurrent-networks">Primer&nbsp;6</a>).</p>
 
-<p><strong>Linear attention</strong> drops the softmax and uses a plain product of feature maps: score(<var>q</var>, <var>k</var>) = φ(<var>q</var>)·φ(<var>k</var>). Then the output for token <var>t</var> regroups by associativity:</p>
+<p>The good part: every new token costs the same, no matter how long the text is, and memory never grows.</p>
 
+<p>The bad part: a fixed-size summary cannot hold everything. It is like a hash table with far more items than slots. Old facts blur together. Ask for a phone number from 50K tokens ago, and it may be gone. On tasks like this, such models still trail attention.</p>
+
+<p>So the current trend is to mix both. These <strong>hybrid</strong> models use mostly cheap summary layers, plus a real attention layer every few layers for exact lookups. Whether hybrids can fully match pure attention in the very best models is still an open question.</p>
+
+<details class="deep-dive"><summary>Go deeper: how linear attention works, and which models use hybrids</summary>
+<p>Linear attention drops the softmax. The score becomes a plain product: score(<var>q</var>, <var>k</var>) = φ(<var>q</var>)·φ(<var>k</var>). Here φ is a function applied to each vector, called a feature map. Then we can change the order of the math, and all past keys and values collapse into one matrix:</p>
 <div class="formula">
   <var>o</var><sub><var>t</var></sub> = Σ<sub><var>j</var>≤<var>t</var></sub> (φ(<var>q</var><sub><var>t</var></sub>)·φ(<var>k</var><sub><var>j</var></sub>)) <var>v</var><sub><var>j</var></sub> = φ(<var>q</var><sub><var>t</var></sub>)<sup>T</sup> <var>S</var><sub><var>t</var></sub>, &nbsp;&nbsp; <var>S</var><sub><var>t</var></sub> = <var>S</var><sub><var>t</var>−1</sub> + φ(<var>k</var><sub><var>t</var></sub>) <var>v</var><sub><var>t</var></sub><sup>T</sup>
-  <span class="where"><var>S</var><sub><var>t</var></sub>: a fixed-size <var>d</var><sub>h</sub> × <var>d</var><sub>h</sub> state matrix that summarizes all keys and values so far (normalization omitted). Each new token costs O(<var>d</var><sub>h</sub>²) regardless of context length, and memory is constant.</span>
+  <span class="where"><var>S</var><sub><var>t</var></sub>: the summary, a fixed <var>d</var><sub>h</sub> × <var>d</var><sub>h</sub> matrix (normalization left out). Each new token costs O(<var>d</var><sub>h</sub>²), whatever the context length.</span>
 </div>
-
-<p>This is an RNN (<a href="p6-before-transformers.html#p6-recurrent-networks">Primer&nbsp;6</a> introduces recurrent networks): a fixed-size state updated once per token. It is fast and needs no growing cache. The catch is the fixed size. Every past token is written into the same <var>d</var><sub>h</sub> × <var>d</var><sub>h</sub> matrix by superposition, like a hash table with far more items than buckets and no collision handling. Exact recall (repeat a phone number from 50K tokens ago, copy a long passage) suffers. Modern versions add forgetting and smarter writes. <strong>Mamba</strong> (2023), a selective state-space model, makes the state’s decay and input/output projections depend on the current token, so the model chooses what to keep. <strong>Gated DeltaNet</strong> uses a “delta rule” update that first reads what the state currently stores for key <var>k</var> and writes only the correction, plus a decay gate.</p>
-
-<p>Pure recurrent models still trail attention on recall-heavy tasks, so the trend in 2025–2026 is <strong>hybrids</strong>: mostly linear or state-space layers, with a full attention layer every few layers for exact lookup.</p>
-
+<p>Newer versions are smarter about what they store:</p>
 <ul>
-<li><strong>Qwen3-Next 80B-A3B</strong>: 48 layers in a repeating pattern of 3 Gated DeltaNet layers then 1 gated softmax-attention layer. <strong>Qwen3.5</strong> (e.g. 397B-A17B) carries the same 3:1 pattern into Qwen’s main line.</li>
-<li><strong>Kimi Linear</strong>: Kimi Delta Attention layers mixed with MLA layers at about 3:1.</li>
+<li><strong>Mamba</strong> (2023) lets the current token decide how much of the old summary to keep and what to add.</li>
+<li><strong>Gated DeltaNet</strong> first reads what the summary already holds for a key, then writes only the correction. It can also forget.</li>
+</ul>
+<p>Hybrid models in 2025–2026:</p>
+<ul>
+<li><strong>Qwen3-Next 80B-A3B</strong>: 48 layers, in a repeating pattern of 3 Gated DeltaNet layers and 1 gated softmax-attention layer. <strong>Qwen3.5</strong> (e.g. 397B-A17B) uses the same 3:1 pattern.</li>
+<li><strong>Kimi Linear</strong>: Kimi Delta Attention and MLA layers, at about 3:1.</li>
 <li><strong>NVIDIA Nemotron 3</strong>: Mamba-2 layers with a few attention layers.</li>
 </ul>
-
-<p>Only the attention layers keep a KV cache, so a 3:1 hybrid caches roughly a quarter as much, and its per-token cost grows four times more slowly with context. Whether hybrids fully match pure attention at the frontier is still an open question; the industry is clearly testing it at scale.</p>
+<p>Only the attention layers need a KV cache. So a 3:1 hybrid stores roughly a quarter as much. Its cost per token also grows four times more slowly as the text gets longer.</p>
+</details>
 </section>
 
 <section>
-<h2>Long context in practice</h2>
+<h2 id="long-context-in-practice">Long context in practice</h2>
 
-<p>A model that <em>accepts</em> 128K tokens does not necessarily <em>use</em> all of them well. Two well-known measurements:</p>
+<p>A model that <em>accepts</em> 128K tokens does not always <em>use</em> them well. Tests have shown two things:</p>
 
 <ul>
-<li><strong>Lost in the middle</strong> (Liu et al., 2023). In multi-document question answering and key-value retrieval, accuracy was highest when the relevant information was at the beginning or the end of the context and dropped clearly when it was in the middle: a U-shaped curve.</li>
-<li><strong>RULER</strong> (Hsieh et al., 2024). Simple needle-in-a-haystack tests were nearly saturated, but on harder synthetic tasks (multiple needles, multi-hop tracing, aggregation) 17 long-context models all degraded with length. Although all claimed 32K or more, only about half held satisfactory performance at 32K.</li>
+<li><strong>Lost in the middle</strong> (2023). Models find facts best at the start or the end of a long text. Facts in the middle are missed more often.</li>
+<li><strong>RULER</strong> (2024). On simple tests with one hidden fact, scores were almost perfect. On harder tasks, all 17 tested models got worse as the text got longer. All of them claimed 32K tokens or more, but only about half still did well at 32K.</li>
 </ul>
 
-<p>Frontier models have improved a lot since these papers, especially on retrieval. Treat advertised context as an upper bound, and test effective context on your own task. Mechanically, the reasons are the ones you have seen in this chapter:</p>
+<p>The best models have improved a lot since then, especially at finding facts. Still, treat the advertised context length as an upper limit, and test on your own task.</p>
 
+<p>Why does this happen? You already know the reasons:</p>
 <ol>
-<li><strong>Dilution.</strong> A relevant key must outscore every irrelevant one. With 100K competitors, many small accidental matches together can take a lot of the softmax mass. YaRN’s temperature term exists for exactly this reason.</li>
-<li><strong>Training distribution.</strong> Most text has its useful information nearby, so heads learn recency and sink habits. Truly long-range dependencies are rare even in the long-context training phase. For Llama 3, that phase was about 800 B tokens out of more than 15 T.</li>
-<li><strong>Position stretching</strong> is approximate. The slowest RoPE pairs were trained on a narrow range of angles and interpolated afterwards.</li>
-<li><strong>Architecture shortcuts.</strong> Sliding windows, sparse selection and recurrent layers all trade some exact long-range access for cost.</li>
+<li><strong>Too much competition.</strong> The right key must beat every wrong one. With 100K wrong keys, many small matches add up and take weight away.</li>
+<li><strong>Little practice.</strong> In most training text, the useful part is close by. Text that really needs a fact from far back is rare, even in long-context training.</li>
+<li><strong>Stretched positions.</strong> The slow RoPE hands were trained on a small range and then stretched.</li>
+<li><strong>Shortcuts.</strong> Windows, sparse attention and summary layers all give up some exact access to save cost.</li>
 </ol>
 
-<p>Practical consequences: put the question or instructions <em>after</em> long documents (or at both ends), keep context relevant instead of stuffing it, and remember that every extra token costs prefill compute (quadratic term), cache memory (<a href="12-kv-cache.html">Chapter 12</a>) and money (<a href="15-serving.html">Chapter 15</a>).</p>
-</section>
-
-<section>
-<h2>Attention in numbers</h2>
-
-<div class="table-wrap">
-<table class="data">
-  <tr><th>Quantity (Llama 3.1 8B)</th><th class="num">Value</th><th>Where it comes from</th></tr>
-  <tr><td>Query heads × head dim</td><td class="num">32 × 128</td><td><var>h</var>·<var>d</var><sub>h</sub> = <var>d</var> = 4,096</td></tr>
-  <tr><td>KV heads (GQA group size)</td><td class="num">8 (4)</td><td>4 query heads share each key/value head</td></tr>
-  <tr><td>Attention weights per layer</td><td class="num">41,943,040</td><td>W<sub>Q</sub> 16.8 M + W<sub>K</sub> 4.2 M + W<sub>V</sub> 4.2 M + W<sub>O</sub> 16.8 M</td></tr>
-  <tr><td>Attention weights, all 32 layers</td><td class="num">1.34 B (17%)</td><td>the MLPs hold most of the rest</td></tr>
-  <tr><td>Score scale</td><td class="num">1/√128 ≈ 0.088</td><td>keeps score variance near 1</td></tr>
-  <tr><td>RoPE</td><td class="num">64 pairs, base 500,000</td><td>wavelengths 6.3 tokens … 2.56 M tokens (×8 after scaling for slow pairs)</td></tr>
-  <tr><td>Context scaling</td><td class="num">8,192 → 131,072</td><td>pairs 0–28 kept, 29–34 blended, 35–63 slowed 8×</td></tr>
-  <tr><td>Attention FLOPs for a token at position t</td><td class="num">≈ 4·L·d·t</td><td>4.3 GFLOP at t = 8K; 68.7 GFLOP at 128K (weights: 16 GFLOP)</td></tr>
-  <tr><td>One head’s score matrix if stored (BF16)</td><td class="num">2·n² bytes</td><td>134 MB at 8K; 34 GB at 128K; never stored by FlashAttention</td></tr>
-  <tr><td>Decode attention intensity</td><td class="num">≈ 4 FLOPs/byte</td><td>= GQA group size; H100 ridge ≈ 295 → memory-bound</td></tr>
-</table>
-</div>
-
-<aside class="callout key"><div class="callout-title">Key takeaways</div>
+<p>What you can do:</p>
 <ul>
-<li>Attention is a soft, trainable dictionary lookup and the only place tokens exchange information.</li>
-<li>One head: project to Q, K, V; score QKᵀ/√d<sub>h</sub>; mask the future; softmax each row; mix V. Many narrow heads run in parallel and are merged by W<sub>O</sub>.</li>
-<li>The causal mask makes training parallel and honest and makes the KV cache possible.</li>
-<li>RoPE rotates pairs of dimensions at geometric speeds so that scores depend on relative position. Context extension slows only the slow pairs.</li>
-<li>Prefill attention is O(n²) FLOPs. Decode attention is one query row against the cache, O(t) per token and memory-bound.</li>
-<li>Variants trade along two axes: make each cached token smaller (GQA, MQA, MLA) or read fewer of them (windows, sinks, sparse selection, recurrent hybrids).</li>
-</ul></aside>
-</section>
-
-<section class="build">
-<h2><span class="build-tag">Build it</span>An attention lab: your own GQA + RoPE layer inside a real Llama</h2>
-
-<div class="build-meta">
-  <span><b>Time</b>16–24 hours</span>
-  <span><b>Level</b>Intermediate to advanced</span>
-  <span><b>Stack</b>Python, PyTorch, Hugging Face transformers, matplotlib</span>
-  <span><b>Hardware</b>1 GPU, 24 GB+ (40 GB+ to check Llama 3.1 8B in FP32)</span>
-  <span><b>Uses</b>Sections: One attention head, exactly · Causal masking · Many heads in parallel · What heads learn · RoPE: position as rotation · Stretching the context window · The n² problem · Sharing keys and values · Local, sparse and sink attention</span>
-</div>
-
-<p>You will write the attention layer yourself: one head, then many, then grouped-query attention with RoPE and Llama 3.1’s scaling rule. Then you open a Hugging Face Llama, take out every layer’s <code>self_attn</code> module and put yours in its place. When the logits match the stock model, the one layer where tokens exchange information is code you wrote and understand line by line.</p>
-
-<p>Owning that layer is what makes the second half possible. The stock module does not let you cheaply read every head’s weights, switch single heads off, change the mask or swap the RoPE frequencies. Yours does. So you turn the chapter’s claims into experiments: find previous-token, sink and induction heads in a real model; break a sliding window by dropping the sinks and repair it with four tokens; stretch a 2,048-token model to 16,384 with five RoPE rules; and measure the 2·<var>n</var>² bytes and the <var>g</var> FLOPs/byte yourself.</p>
-
-<p>On paper attention is eight lines of NumPy. A real implementation hides a dozen ways to be silently wrong: the pair layout, the query-to-KV-head mapping, the scaling rule, the mask value, the softmax precision. A model that still writes fluent text with your layer inside it is the strictest test there is.</p>
-
-<h3>The deliverable</h3>
-<ul>
-  <li><code>attnlab/</code>, a small library: <code>attention.py</code> (GQA attention with causal, sliding-window and sink masks), <code>rope.py</code> (frequency table, both pair layouts, five scaling rules) and <code>patch.py</code> (swap your layer into a Llama-family model, with switches to record head statistics and ablate heads).</li>
-  <li>A <code>pytest</code> suite that checks your layer against PyTorch’s <code>scaled_dot_product_attention</code> and Hugging Face’s RoPE code, plus property tests for causality, permutation equivariance and relative position.</li>
-  <li>Four experiment scripts, each producing plots: head-type heatmaps and an ablation chart, a sinks-versus-window loss curve, a context-stretching loss curve, and prefill/decode cost curves.</li>
-  <li><code>REPORT.md</code>: a table with this chapter’s numbers next to the values you measured or computed.</li>
+<li>Put your question <em>after</em> a long document, or both before and after it.</li>
+<li>Include only text that matters.</li>
+<li>Remember that every extra token costs compute, memory (<a href="12-kv-cache.html">Chapter 12</a>) and money (<a href="15-serving.html">Chapter 15</a>).</li>
 </ul>
 
-<h3>Setup</h3>
-<p>Two models. <code>meta-llama/Llama-3.1-8B</code> (the base model) is the chapter’s running example: 32 query heads, 8 KV heads, <var>d</var><sub>h</sub> = 128, 16 GB in BF16. It is gated, so accept the license on its Hugging Face page first. <code>TinyLlama/TinyLlama_v1.1</code> is the ungated fallback for every milestone: the same Llama architecture with 22 layers, 32 query heads and 4 KV heads of 64 dimensions, RoPE base 10,000, and a training context of only 2,048 tokens. That short window and that base (the one in the chapter’s NTK example) make it the better subject for milestone 6 anyway. For long text, use <code>emozilla/pg19-test</code> on the Hub: 100 public-domain books from the PG-19 test split.</p>
-
-<pre><code>pip install torch transformers datasets matplotlib pytest
-hf auth login                  <span class="c"># only for the gated Llama 3.1 8B</span>
-
-attnlab/      attention.py  rope.py  patch.py
-tests/        test_attention.py  test_rope.py  test_patch.py
-experiments/  heads.py  sinks.py  context.py  cost.py
-REPORT.md</code></pre>
-
-<h3>Milestones</h3>
-<ol class="milestones">
-  <li>
-    <div class="ms-title">One head, then many: a reference GQA layer</div>
-    <p>Port the NumPy head from “The low-level view of one head” to batched PyTorch, then generalize it to <var>h</var> query heads and <var>h</var><sub>kv</sub> KV heads. Do not copy keys with <code>repeat_kv</code>: view the queries as (<var>B</var>, <var>h</var><sub>kv</sub>, <var>g</var>, <var>n</var>, <var>d</var><sub>h</sub>) so the <var>g</var> heads that share a KV head ride together, as in “GQA in practice”. The same function then covers MHA (<var>h</var><sub>kv</sub> = <var>h</var>) and MQA (<var>h</var><sub>kv</sub> = 1). Add a <code>q_chunk</code> option that processes query rows in blocks; it is exact and keeps the score tile small for the long runs later. Leave <code>window</code> and <code>n_sink</code> for milestone 5.</p>
-    <pre><code><span class="k">def</span> <span class="f">attention</span>(q, k, v, *, causal=<span class="k">True</span>, window=<span class="k">None</span>, n_sink=<span class="n">0</span>, q_chunk=<span class="k">None</span>,
-              scale=<span class="k">None</span>, return_probs=<span class="k">False</span>, backend=<span class="s">"naive"</span>):
-    <span class="s">"""q: (B, h, n, d_h); k, v: (B, h_kv, n, d_h) with h % h_kv == 0.
-    Returns o: (B, h, n, d_h), plus probs: (B, h, n, n) if return_probs."""</span>
-    ...</code></pre>
-    <p class="check">Your output matches <code>torch.nn.functional.scaled_dot_product_attention(q, k, v, is_causal=True, enable_gqa=True)</code> to about 1e-5 in FP32 for <var>h</var> = 32 and <var>h</var><sub>kv</sub> ∈ {32, 8, 1}. Changing token <var>j</var>’s query, key and value leaves every output row <var>i</var> &lt; <var>j</var> exactly unchanged (<code>torch.equal</code>): the causal mask as a test. With the mask off and no RoPE, permuting the tokens permutes the outputs the same way (“Position: attention is blind to order”). For random unit-variance vectors with <var>d</var><sub>h</sub> = 128, raw dot products have a standard deviation near 11.3 and scaled ones near 1.</p>
-  </li>
-  <li>
-    <div class="ms-title">RoPE: two layouts, a frequency ladder and five scaling rules</div>
-    <p>Write the frequency table θ<sub><var>i</var></sub> = <var>b</var><sup>−2<var>i</var>/<var>d</var><sub>h</sub></sup> and a rotation that supports both pair layouts from the deep dive in “RoPE: position as rotation”: <code>"interleaved"</code> (Meta: pairs (0,1), (2,3), …) and <code>"half"</code> (Hugging Face’s <code>rotate_half</code>: pairs (0,64), (1,65), …). Then implement the rules from “Stretching the context window” as functions of the frequency vector: <code>none</code>, <code>pi</code> (divide every θ by <var>s</var>), <code>ntk</code> (raise the base), <code>llama3</code> (Meta’s <code>apply_scaling</code>, vectorized with <code>torch.where</code> instead of the loop) and <code>yarn</code> (a by-parts ramp plus the temperature factor, returned separately).</p>
-    <pre><code><span class="k">def</span> <span class="f">rope_freqs</span>(d_h: int, base: float) -&gt; Tensor: ...         <span class="c"># (d_h/2,) theta_i in fp32</span>
-<span class="k">def</span> <span class="f">scale_freqs</span>(theta, rule: str, s: float, L_train: int, **kw
-                ) -&gt; tuple[Tensor, float]: ...            <span class="c"># (theta', attention factor)</span>
-<span class="k">def</span> <span class="f">apply_rope</span>(x, pos, theta, layout=<span class="s">"half"</span>) -&gt; Tensor: ...  <span class="c"># x: (..., n, d_h)</span></code></pre>
-    <p class="check">With <var>d</var><sub>h</sub> = 128 and <var>b</var> = 500,000, the wavelengths 2π/θ<sub><var>i</var></sub> of pairs 0, 16, 32 and 63 come out at 6.28, 167, 4,443 and 2.56 M tokens. Your <code>llama3</code> rule leaves pairs 0–28 untouched, divides pairs 35–63 by exactly 8, blends 29–34, and moves the slowest wavelength to 20.5 M. <code>ntk</code> with <var>b</var> = 10,000 and <var>s</var> = 4 gives <var>b</var>′ ≈ 40,890; the <code>yarn</code> factor for <var>s</var> = 8 is 1.208. Your <code>llama3</code> and <code>yarn</code> frequencies match Hugging Face’s <code>ROPE_INIT_FUNCTIONS</code> (in <code>transformers.modeling_rope_utils</code>) to 1e-6 relative. Property tests: rotation preserves norms; shifting both positions by the same offset leaves ⟨<var>R</var><sub><var>m</var></sub><var>q</var>, <var>R</var><sub><var>n</var></sub><var>k</var>⟩ unchanged (reproduce the worked example’s 0.071); the two layouts give identical scores once you permute the dimensions of <var>q</var> and <var>k</var> to match.</p>
-  </li>
-  <li>
-    <div class="ms-title">Swap it into a real Llama and match the logits</div>
-    <p>Write a module that reuses the stock layer’s <code>q_proj</code>, <code>k_proj</code>, <code>v_proj</code> and <code>o_proj</code> and does everything in between with your code: the reshapes from “Shapes and memory layout”, RoPE computed from <code>position_ids</code> (ignore the cos/sin tables Hugging Face passes in), your <code>attention()</code>, and the head merge. Replace <code>model.model.layers[i].self_attn</code> in every layer. Run with <code>use_cache=False</code> on unpadded inputs; the KV cache is <a href="12-kv-cache.html">Chapter 12</a>’s project. Debug one layer at a time before swapping them all: capture each stock module’s input and output with <code>register_forward_hook(..., with_kwargs=True)</code>, feed the same input to yours, compare.</p>
-    <pre><code><span class="k">class</span> <span class="f">MyAttention</span>(nn.Module):
-    <span class="k">def</span> <span class="f">__init__</span>(self, stock, config, rope_rule=<span class="s">"auto"</span>): ...  <span class="c"># reuse stock.q_proj etc.</span>
-    <span class="k">def</span> <span class="f">forward</span>(self, hidden_states, position_ids=<span class="k">None</span>, **kwargs):
-        ...
-        <span class="k">return</span> out, <span class="k">None</span>   <span class="c"># the decoder layer unpacks two values; check your version</span>
-
-<span class="k">def</span> <span class="f">patch</span>(model, **opts) -&gt; list[MyAttention]: ...   <span class="c"># keep handles for milestones 4-6</span></code></pre>
-    <p class="check">TinyLlama in FP32: every layer’s output matches the stock module to FP32 rounding (around 1e-5 relative), the largest logit difference is below 1e-3, and a 50-token greedy continuation is identical. Llama 3.1 8B in BF16 (FP32 if you have the memory): the next-token argmax agrees at 99%+ of positions over a few thousand PG-19 tokens, and perplexity agrees within 0.5%. Then sabotage on purpose: use the <code>interleaved</code> layout on Hugging Face weights, or send query head <var>j</var> to KV head <var>j</var> mod <var>h</var><sub>kv</sub> instead of ⌊<var>j</var>/<var>g</var>⌋. Perplexity should get dramatically worse both times. Keep these as tests; they prove your checks can fail.</p>
-  </li>
-  <li>
-    <div class="ms-title">Find the heads the chapter describes</div>
-    <p>Give your module a recording switch that reduces each head’s attention weights to a few numbers on the GPU; full (<var>h</var>, <var>n</var>, <var>n</var>) tensors for every layer fill memory fast. Following “What heads learn”, compute three scores per (layer, head): <em>previous-token</em>, the mean weight on <var>i</var>−1; <em>sink</em>, the mean weight on position 0; and <em>induction</em>: on BOS followed by <var>T</var> random tokens repeated twice, the mean weight from each second-copy position <var>i</var> onto <var>i</var>−<var>T</var>+1, the token that followed the earlier occurrence. Then add a head mask that zeroes chosen heads before <var>W</var><sub>O</sub>; the second form of the multi-head formula shows this removes exactly that head’s additive contribution. Measure the loss on the repeated half with nothing ablated, with the top-<var>k</var> induction heads ablated, and with <var>k</var> random heads ablated, for <var>k</var> = 1, 4, 16.</p>
-    <pre><code><span class="k">def</span> <span class="f">head_scores</span>(probs: Tensor, T: int) -&gt; dict[str, Tensor]:
-    <span class="s">"""probs: (h, n, n) for one layer, n = 2T + 1 (BOS first).
-    Returns 'prev', 'sink' and 'induction', each of shape (h,)."""</span></code></pre>
-    <p class="check">You have three layer × head heatmaps. No layer-0 head has a high induction score, because an induction head needs a previous-token head in an earlier layer; the strongest previous-token heads sit in earlier layers than the strongest induction heads. Loss on the second copy is far below loss on the first (the model copies). Ablating the top-<var>k</var> induction heads raises that loss far more than ablating <var>k</var> random heads (average several draws), and random ablation barely moves it: the redundancy the chapter warns about. Averaged over heads, the sink score is small in the first layer or two and large in most later layers. Cross-check one layer’s recorded weights against the stock model loaded with <code>attn_implementation="eager"</code> and <code>output_attentions=True</code>.</p>
-  </li>
-  <li>
-    <div class="ms-title">Change the mask: sliding windows and attention sinks</div>
-    <p>Implement <code>window</code> and <code>n_sink</code>: row <var>i</var> may read keys <var>j</var> with <var>i</var> − <var>W</var> &lt; <var>j</var> ≤ <var>i</var>, plus keys <var>j</var> &lt; <var>n</var><sub>sink</sub>, the patterns of Figure 5.14. Use PG-19 text at the model’s trained length (8,192 tokens for Llama 3.1 8B, 2,048 for TinyLlama) so unseen positions cannot confound the result, and measure per-position loss under three masks: full causal, window only (<var>W</var> = 1,024 for Llama, 256 for TinyLlama), and window plus the first 4 tokens, StreamingLLM’s recipe from “Attention sinks”. Plot loss against position in buckets. Also add gpt-oss’s sink logit as an option: one extra logit <var>b</var> per head in the softmax denominator.</p>
-    <p class="check">Below position <var>W</var> the three curves coincide exactly (same backend, same chunking), because the masks agree there: a free test of your mask code. Past <var>W</var>, window-only loss rises sharply while window plus 4 sinks stays close to full attention, so dropping the sinks costs far more than dropping the long-range context. Your sink-logit softmax reproduces ordinary softmax as <var>b</var> → −∞ and drives the head’s output toward zero when <var>b</var> dominates every score.</p>
-  </li>
-  <li>
-    <div class="ms-title">Stretch TinyLlama from 2,048 to 16,384 tokens with five RoPE rules</div>
-    <p>This is the experiment behind “Stretching the context window”, run zero-shot (no fine-tuning). Feed 16,384-token chunks of PG-19 books (<var>s</var> = 8) through TinyLlama under each rule: <code>none</code>, <code>pi</code>, <code>ntk</code>, <code>llama3</code> (factor 8, low and high frequency factors 1 and 4, original length 2,048) and <code>yarn</code> (factor 8). Plot per-position loss for all five on one chart. A 16K × 16K score matrix for 32 heads is 17 GB per layer in BF16, so switch <code>attention()</code> to <code>backend="sdpa"</code> here; the frequencies stay yours. Before you look at the curves, predict them: for each rule, list which of TinyLlama’s 32 pairs reach angles by position 16,384 that they never reached below 2,048.</p>
-    <p class="check">For <code>none</code>, the out-of-range pairs are exactly those with wavelengths above 2,048 tokens (pairs 21–31), and the loss climbs steeply soon after position 2,048. Below 2,048, <code>ntk</code> and <code>llama3</code> stay much closer to <code>none</code> than <code>pi</code> does, because <code>pi</code> squeezes the fast pairs 8×. Past 2,048, the frequency-aware rules degrade far more gracefully than <code>none</code>. Your out-of-range table predicts the ordering you see; write one paragraph in <code>REPORT.md</code> on why every rule still loses quality far out, with “Long context in practice” in mind.</p>
-  </li>
-  <li>
-    <div class="ms-title">Measure the n² problem and the memory-bound decode</div>
-    <p>Benchmark one attention layer with Llama 3.1 8B’s shapes (32 query heads, 8 KV heads, <var>d</var><sub>h</sub> = 128, BF16) on random tensors; no model needed. Prefill: for <var>n</var> = 1K … 32K, time your naive backend (no chunking) and SDPA’s flash kernel, and record peak extra memory. You are <em>using</em> FlashAttention here, not building it; that is <a href="15-serving.html">Chapter 15</a>. Decode: one query row per head against <var>t</var> = 1K … 128K cached keys and values, with your grouped implementation, a <code>repeat_kv</code> version that expands to 32 heads first, and <var>h</var><sub>kv</sub> ∈ {32, 8, 1}. Convert every timing into achieved TFLOP/s and GB/s using the counts in “The n² problem: cost at prefill and decode”.</p>
-    <pre><code><span class="k">def</span> <span class="f">bench</span>(fn, *args, warmup=<span class="n">5</span>, iters=<span class="n">50</span>) -&gt; float:
-    <span class="s">"""Median milliseconds, timed with torch.cuda.Event."""</span>
-
-<span class="k">def</span> <span class="f">decode_bytes</span>(t, h_kv, d_h=<span class="n">128</span>, bytes_per=<span class="n">2</span>) -&gt; int: ...  <span class="c"># K and V read per step</span>
-<span class="k">def</span> <span class="f">decode_flops</span>(t, h, d_h=<span class="n">128</span>) -&gt; int: ...</code></pre>
-    <p class="check">Naive peak extra memory grows as <var>n</var>² and is a small multiple of 2·<var>n</var>²·<var>h</var> bytes (one copy of <var>S</var> is 4.3 GB per layer at 8,192, the chapter’s number); the naive version runs out of memory by 32K even on an 80 GB card, while SDPA’s extra memory grows linearly. On a log-log plot, SDPA prefill time approaches slope 2 at large <var>n</var>. Decode time grows linearly in <var>t</var> and in <var>h</var><sub>kv</sub>. At large <var>t</var> your achieved bandwidth is a sizeable fraction of your GPU’s HBM spec, and FLOPs per byte come out near <var>g</var> (1 for MHA, 4 for GQA-8, 32 for MQA), far below the ridge point (“Low-level: decode attention is memory-bound”). The <code>repeat_kv</code> version is measurably slower than the grouped one at the same <var>h</var><sub>kv</sub>.</p>
-  </li>
-</ol>
-
-<h3>Done when</h3>
-<ul class="checklist">
-  <li><code>pytest</code> is green: attention versus SDPA for MHA, GQA and MQA; the causality, permutation and relative-position property tests; your <code>llama3</code> and <code>yarn</code> frequencies versus Hugging Face’s; and the sabotage tests fail the way they should.</li>
-  <li>Your layer runs inside every block of TinyLlama (FP32 logits within 1e-3, identical greedy text) and of Llama 3.1 8B (perplexity within 0.5% of stock).</li>
-  <li><code>heads.png</code> and <code>ablation.png</code> show three head-type heatmaps and an ablation chart in which the top induction heads hurt copying far more than random heads do.</li>
-  <li><code>sinks.png</code> shows window-only loss breaking past <var>W</var> and four sink tokens repairing it.</li>
-  <li><code>context.png</code> shows five RoPE rules on one loss-versus-position chart out to 16,384, explained pair by pair.</li>
-  <li><code>cost.png</code> shows prefill time and memory versus <var>n</var> and decode time versus <var>t</var> and <var>h</var><sub>kv</sub>, annotated with achieved GB/s and FLOPs per byte.</li>
-  <li><code>REPORT.md</code> puts at least ten of this chapter’s numbers (the wavelengths, pairs 0–28/29–34/35–63, 40,890, 1.208, 134 MB, 4.3 GB, ≈ 4 FLOPs/byte, 41,943,040 attention parameters per layer, …) next to your own values.</li>
-</ul>
-
-<details class="deep-dive"><summary>Hints (open only when stuck)</summary>
+<details class="deep-dive"><summary>Go deeper: details behind these results</summary>
 <ul>
-  <li>Compute position × θ in FP32 or FP64, never BF16. BF16 keeps 8 significant bits, so position 10,000 becomes 9,984. Cast cos and sin to the model’s dtype only at the end.</li>
-  <li>Hugging Face checkpoints use the <code>"half"</code> layout; their conversion script permuted the rows of <var>W</var><sub>Q</sub> and <var>W</var><sub>K</sub> to match. Meta’s original checkpoints use <code>"interleaved"</code>.</li>
-  <li>If <var>q</var> is (<var>B</var>, <var>h</var>, <var>n</var>, <var>d</var><sub>h</sub>) with heads contiguous, <code>q.view(B, h_kv, g, n, d_h)</code> puts query head <var>j</var> in group <var>j</var> // <var>g</var>, which is what Llama expects. <code>k.unsqueeze(2)</code> then broadcasts over the group without a copy.</li>
-  <li>Run the softmax in FP32 and cast back, as the stock eager path does; a BF16 softmax over thousands of keys eats your 0.5% budget. For the FP32 comparisons, set <code>torch.backends.cuda.matmul.allow_tf32 = False</code>.</li>
-  <li>−∞ is safe in causal rows because the diagonal is always allowed, but any fully masked row becomes NaN. Write a test for it and decide what you want (the “Low-level: how the mask is applied” callout).</li>
-  <li>Recent <code>transformers</code> versions keep RoPE settings in <code>config.rope_parameters</code>; older ones use <code>config.rope_theta</code> and <code>config.rope_scaling</code>. TinyLlama’s config has no base at all, so the default 10,000 applies.</li>
-  <li>The decoder layer calls <code>self_attn</code> with keyword arguments. Accept <code>**kwargs</code> and ignore <code>attention_mask</code>; that is only safe because you use batch size 1 or equal-length, unpadded batches.</li>
-  <li>Hugging Face’s YaRN folds the attention factor into cos and sin, so both <var>q</var> and <var>k</var> are scaled and the scores grow by its square. Use the same convention when you compare.</li>
-  <li>Induction sequences: draw ordinary token IDs (no special tokens), <var>T</var> between 200 and 500, BOS first, and score only the second copy.</li>
-  <li>Benchmarks: warm up, synchronize, take medians, and call <code>torch.cuda.reset_peak_memory_stats()</code> before each size. Force the kernel with <code>torch.nn.attention.sdpa_kernel(SDPBackend.FLASH_ATTENTION)</code> so you know what you measured.</li>
+<li>“Lost in the middle” (Liu et al.) tested question answering over many documents, and looking up values by key. Accuracy plotted against position gave a U-shaped curve.</li>
+<li>RULER (Hsieh et al.) used harder tasks: several hidden facts, facts that must be chained together, and counting across the text.</li>
+<li>YaRN’s larger scores, from the stretching section, are there to fight the competition problem.</li>
+<li>For Llama 3, the long-context phase was about 800 B tokens, out of more than 15 T in total.</li>
 </ul>
 </details>
-
-<h3>Stretch goals</h3>
-<ul>
-  <li><strong>MLA in miniature.</strong> With random weights at DeepSeek-V3’s sizes (<var>d</var><sub>c</sub> = 512, <var>d</var><sub>R</sub> = 64, 128 heads), implement MLA naively and with “The absorption trick”. Show the two agree to FP32 rounding, count the cached numbers per token (576, against 2,048 for Llama’s GQA), and benchmark decode intensity against the chapter’s ≈ 240 FLOPs/byte.</li>
-  <li><strong>Passkey retrieval.</strong> Hide a 5-digit number at depths 0–100% of a 4K–16K haystack and plot accuracy against depth and length for each RoPE rule on TinyLlama, or for Llama 3.1 8B out to 128K with the SDPA backend (compute logits only for the answer positions). Compare with “Long context in practice”.</li>
-  <li><strong>Linear attention as an RNN.</strong> Implement causal linear attention in its parallel (masked matrix) and recurrent (state <var>S</var><sub><var>t</var></sub>) forms and check they agree. Then write <var>N</var> random key/value pairs into one <var>d</var><sub>h</sub> × <var>d</var><sub>h</sub> state, read them back, and plot retrieval error as <var>N</var> passes <var>d</var><sub>h</sub>: the overfull hash table from “Beyond softmax attention”.</li>
-  <li><strong>Train the stretch in.</strong> Fine-tune TinyLlama for a few hundred steps on 8K-token chunks of books outside your evaluation set, with your <code>llama3</code> or <code>yarn</code> rule (LoRA through <code>peft</code> is fine), and re-plot milestone 6: the “then training briefly on long text” half of the story.</li>
-</ul>
 </section>
 
 <section>
-<h2>Further reading</h2>
+<h2 id="attention-in-numbers">Attention in numbers</h2>
+
+<aside class="callout key"><div class="callout-title">The whole chapter in six lines</div>
+<ul>
+<li>Attention is the only place where tokens share information. It works like a soft dictionary lookup.</li>
+<li>One head: make Q, K and V; score; mask the future; softmax; mix the values. Many small heads run in parallel.</li>
+<li>The causal mask stops cheating in training, and makes the KV cache possible.</li>
+<li>RoPE rotates queries and keys, so scores depend on distance.</li>
+<li>When reading a prompt, attention work grows with <var>n</var>². Writing a token costs one row, and is limited by memory speed.</li>
+<li>To make it cheaper, shrink each saved token (GQA, MQA, MLA) or read fewer of them (windows, sparse attention, hybrids).</li>
+</ul></aside>
+
+<details class="deep-dive"><summary>Reference table: Llama 3.1 8B attention in numbers</summary>
+<div class="table-wrap">
+<table class="data">
+  <tr><th>What</th><th class="num">Value</th><th>Where it comes from</th></tr>
+  <tr><td>Query heads × head size</td><td class="num">32 × 128</td><td><var>h</var>·<var>d</var><sub>h</sub> = <var>d</var> = 4,096</td></tr>
+  <tr><td>Key/value heads (group size)</td><td class="num">8 (4)</td><td>4 query heads share each one</td></tr>
+  <tr><td>Attention weights per layer</td><td class="num">41,943,040</td><td>W<sub>Q</sub> 16.8 M + W<sub>K</sub> 4.2 M + W<sub>V</sub> 4.2 M + W<sub>O</sub> 16.8 M</td></tr>
+  <tr><td>Attention weights, all 32 layers</td><td class="num">1.34 B (17%)</td><td>the MLPs hold most of the rest</td></tr>
+  <tr><td>Score scale</td><td class="num">1/√128 ≈ 0.088</td><td>keeps the scores small enough for softmax</td></tr>
+  <tr><td>RoPE</td><td class="num">64 pairs, base 500,000</td><td>one turn takes 6.3 tokens … 2.56 M tokens (×8 for slow pairs after scaling)</td></tr>
+  <tr><td>Context stretching</td><td class="num">8,192 → 131,072</td><td>pairs 0–28 kept, 29–34 blended, 35–63 slowed 8×</td></tr>
+  <tr><td>Attention FLOPs for a token at position t</td><td class="num">≈ 4·L·d·t</td><td>4.3 GFLOP at t = 8K; 68.7 GFLOP at 128K (weights: 16 GFLOP)</td></tr>
+  <tr><td>One head’s score table, if stored (BF16)</td><td class="num">2·n² bytes</td><td>134 MB at 8K; 34 GB at 128K; FlashAttention never stores it</td></tr>
+  <tr><td>Decode attention, math per byte read</td><td class="num">≈ 4 FLOPs/byte</td><td>equals the group size; an H100 needs ≈ 295, so memory is the limit</td></tr>
+</table>
+</div>
+</details>
+</section>
+
+<section>
+<h2 id="check-yourself">Check yourself</h2>
+<p>Try to answer in your own words before you open each one.</p>
+<details class="deep-dive quiz"><summary>1. Why can’t a model without attention predict ␣mat after “The cat sat on the”?</summary>
+<p>All other layers work on one token at a time. The vector for the last <span class="tok">␣the</span> would know nothing about the cat or the sitting. Only attention moves information between tokens.</p></details>
+<details class="deep-dive quiz"><summary>2. What are the query, the key and the value?</summary>
+<p>The query says what a token is looking for. The key says what a token contains. The value is what it hands over. Query and key decide the weights, and the values get mixed using those weights.</p></details>
+<details class="deep-dive quiz"><summary>3. What would happen if we trained without the causal mask?</summary>
+<p>Each row could see the very token it is meant to predict. The model would copy the answer and learn nothing useful.</p></details>
+<details class="deep-dive quiz"><summary>4. A query is at position 105 and a key at position 100. Both move 1,000 tokens later. What happens to their RoPE score?</summary>
+<p>Nothing. Both hands turn by the same extra amount, so the angle between them stays the same. Only the distance (5) matters.</p></details>
+<details class="deep-dive quiz"><summary>5. You double the length of a very long prompt. How much more attention work is there in prefill? And for each new token you write?</summary>
+<p>About four times as much in prefill, because it grows with <var>n</var>². About twice as much for each new token, because each one reads a single row that is twice as long.</p></details>
+<details class="deep-dive quiz"><summary>6. Why do models like Llama share keys and values between heads, but not queries?</summary>
+<p>Queries are used once and thrown away. Keys and values are saved for every past token and read at every step. Sharing them makes the cache smaller and each step faster.</p></details>
+</section>
+
+<!--task:05-->
+<section class="build">
+<h2 id="build-it"><span class="build-tag">Build it</span>Catch the copying head</h2>
+<p>A small language model has 480 attention heads. A few of them have a special job: they remember what came next the last time. The chapter calls them induction heads.</p>
+<p>You write one head yourself. Then you open a real model, set a trap, and catch its copying heads. At the end you turn them off and watch the model forget how to copy.</p>
+<img class="task-img" src="tasks/img/05-1.png" alt="A map of 480 heads. Almost all cells are dark and a few are bright" loading="lazy">
+<div class="build-meta">
+  <span><b>Time</b>about 1 hour</span>
+  <span><b>Needs</b>any laptop, <code>torch</code>, <code>transformers</code> and <code>matplotlib</code>, a 720 MB download</span>
+  <span><b>You get</b>a map of all 480 heads of a real model, with the ones that copy lit up</span>
+</div>
+<p><a class="btn primary task-get" href="tasks/05-copying-head.ipynb" download>Get the notebook</a> <a class="btn task-get" href="tasks/05-copying-head-solution.ipynb" download>Solved version</a></p>
+<p class="small muted">First time with a notebook? <a href="index.html#notebooks">Here is how to open one.</a></p>
+<ol class="milestones">
+<li>
+<div class="ms-title">Write one attention head</div>
+<p>Five words, 16 random numbers for each word, three random matrices. Follow the steps from the chapter: score, mask, softmax, mix.</p>
+<pre><code><span class="k">import</span> torch
+<span class="k">import</span> matplotlib.pyplot <span class="k">as</span> plt
+
+torch.manual_seed(<span class="n">0</span>)
+X = torch.randn(<span class="n">5</span>, <span class="n">16</span>)                        <span class="c"># 5 words, 16 numbers each</span>
+Wq, Wk, Wv = torch.randn(<span class="n">3</span>, <span class="n">16</span>, <span class="n">8</span>) / <span class="n">4</span>        <span class="c"># three matrices, 16 x 8</span>
+
+<span class="k">def</span> <span class="f">head</span>(X, masked=<span class="k">True</span>):
+    Q, K, V = X @ Wq, X @ Wk, X @ Wv
+    S = ...  <span class="c"># every query with every key, divided by √8</span>
+    later = torch.ones(len(X), len(X)).triu(<span class="n">1</span>).bool()
+    <span class="k">if</span> masked:
+        S[later] = ...  <span class="c"># a score so low that softmax gives 0</span>
+    A = torch.softmax(S, dim=-<span class="n">1</span>)
+    out = ...  <span class="c"># mix the values, using the weights in A</span>
+    <span class="k">return</span> A, out
+
+<span class="k">def</span> <span class="f">draw</span>(A, words, title):
+    plt.figure(figsize=(<span class="n">6</span>, <span class="n">5.4</span>))
+    plt.imshow(A, cmap=<span class="s">"Blues"</span>, vmin=<span class="n">0</span>, vmax=<span class="n">1</span>)
+    plt.xticks(range(len(words)), words, rotation=<span class="n">60</span>)
+    plt.yticks(range(len(words)), words)
+    plt.xlabel(<span class="s">"looked at"</span>)
+    plt.ylabel(<span class="s">"the word that looks"</span>)
+    plt.title(title)
+    plt.show()
+
+draw(head(X)[<span class="n">0</span>], <span class="s">"The cat sat on the"</span>.split(), <span class="s">"A head that learned nothing"</span>)</code></pre>
+<details class="deep-dive task-solution"><summary>Show the solution</summary>
+<pre><code><span class="k">import</span> torch
+<span class="k">import</span> matplotlib.pyplot <span class="k">as</span> plt
+
+torch.manual_seed(<span class="n">0</span>)
+X = torch.randn(<span class="n">5</span>, <span class="n">16</span>)                        <span class="c"># 5 words, 16 numbers each</span>
+Wq, Wk, Wv = torch.randn(<span class="n">3</span>, <span class="n">16</span>, <span class="n">8</span>) / <span class="n">4</span>        <span class="c"># three matrices, 16 x 8</span>
+
+<span class="k">def</span> <span class="f">head</span>(X, masked=<span class="k">True</span>):
+    Q, K, V = X @ Wq, X @ Wk, X @ Wv
+    S = Q @ K.T / <span class="n">8</span> ** <span class="n">0.5</span>  <span class="c"># every query with every key, divided by √8</span>
+    later = torch.ones(len(X), len(X)).triu(<span class="n">1</span>).bool()
+    <span class="k">if</span> masked:
+        S[later] = -torch.inf  <span class="c"># a score so low that softmax gives 0</span>
+    A = torch.softmax(S, dim=-<span class="n">1</span>)
+    out = A @ V  <span class="c"># mix the values, using the weights in A</span>
+    <span class="k">return</span> A, out
+
+<span class="k">def</span> <span class="f">draw</span>(A, words, title):
+    plt.figure(figsize=(<span class="n">6</span>, <span class="n">5.4</span>))
+    plt.imshow(A, cmap=<span class="s">"Blues"</span>, vmin=<span class="n">0</span>, vmax=<span class="n">1</span>)
+    plt.xticks(range(len(words)), words, rotation=<span class="n">60</span>)
+    plt.yticks(range(len(words)), words)
+    plt.xlabel(<span class="s">"looked at"</span>)
+    plt.ylabel(<span class="s">"the word that looks"</span>)
+    plt.title(title)
+    plt.show()
+
+draw(head(X)[<span class="n">0</span>], <span class="s">"The cat sat on the"</span>.split(), <span class="s">"A head that learned nothing"</span>)</code></pre>
+</details>
+<div class="task-see"><b>You should see</b>
+<p>Each row is a word that looks, and each row adds up to 1. The upper right is empty. That is the mask: no word can look at later words. The matrices are random, so the rest of the pattern means nothing yet.</p>
+<img class="task-img" src="tasks/img/05-2.png" alt="A 5 by 5 pattern. The cells above the diagonal are empty" loading="lazy">
+</div>
+</li>
+<li>
+<div class="ms-title">Test the mask</div>
+<p>A word must not see the future. Here is a simple test. Change only the last word and run the head again. Which rows of the output should stay the same?</p>
+<pre><code>X2 = X.clone()
+X2[-<span class="n">1</span>] = torch.randn(<span class="n">16</span>)              <span class="c"># a different last word</span>
+
+<span class="k">for</span> masked <span class="k">in</span> [<span class="k">True</span>, <span class="k">False</span>]:
+    same = torch.isclose(head(X, masked)[<span class="n">1</span>], head(X2, masked)[<span class="n">1</span>])
+    print(<span class="s">"mask:"</span>, masked, <span class="s">" row stays the same:"</span>, same.all(dim=<span class="n">1</span>).tolist())</code></pre>
+<div class="task-see"><b>You should see</b>
+<p>With the mask, only the last row changes. The first four words cannot see it. Without the mask, one new word at the end changes every row.</p>
+<pre class="task-out">mask: True  row stays the same: [True, True, True, True, False]
+mask: False  row stays the same: [False, False, False, False, False]</pre>
+</div>
+</li>
+<li>
+<div class="ms-title">Open a real model</div>
+<p>SmolLM2-360M has 32 layers with 15 heads each. It gives us all their patterns if we ask for <code>output_attentions</code>. We draw all 480 of them as tiny pictures.</p>
+<p>Then measure one thing: how much weight goes to the very first token?</p>
+<pre><code><span class="k">from</span> transformers <span class="k">import</span> AutoTokenizer, AutoModelForCausalLM
+
+name = <span class="s">"HuggingFaceTB/SmolLM2-360M"</span>
+tok = AutoTokenizer.from_pretrained(name)
+model = AutoModelForCausalLM.from_pretrained(
+    name, dtype=torch.float32, attn_implementation=<span class="s">"eager"</span>)
+torch.set_grad_enabled(<span class="k">False</span>)          <span class="c"># we only look, we do not train</span>
+
+<span class="k">def</span> <span class="f">patterns</span>(ids):
+    out = model(ids, output_attentions=<span class="k">True</span>)
+    <span class="k">return</span> torch.stack(out.attentions)[:, <span class="n">0</span>]
+
+text = <span class="s">"My friend Harry Potter has a small dog. The dog loves Harry"</span>
+ids = tok(text, return_tensors=<span class="s">"pt"</span>).input_ids
+A = patterns(ids)
+print(<span class="s">"layers, heads, looks, looked at:"</span>, A.shape)
+
+first = ...  <span class="c"># all layers, all heads, rows from 1 on, column 0</span>
+print(<span class="s">"weight on the first token:"</span>, round(first.mean().item(), <span class="n">2</span>))
+
+<span class="c"># put all patterns side by side, with thin lines between them</span>
+tiles = torch.nn.functional.pad(A, (<span class="n">0</span>, <span class="n">2</span>, <span class="n">0</span>, <span class="n">2</span>), value=<span class="n">0.25</span>)
+n = tiles.shape[-<span class="n">1</span>]
+poster = tiles.permute(<span class="n">1</span>, <span class="n">2</span>, <span class="n">0</span>, <span class="n">3</span>).reshape(<span class="n">15</span> * n, <span class="n">32</span> * n)
+plt.figure(figsize=(<span class="n">12</span>, <span class="n">5.8</span>))
+plt.imshow(poster, cmap=<span class="s">"Blues"</span>, vmin=<span class="n">0</span>, vmax=<span class="n">1</span>)
+plt.axis(<span class="s">"off"</span>)
+plt.title(<span class="s">"480 heads: one column per layer, one row per head"</span>)
+plt.show()</code></pre>
+<details class="deep-dive task-solution"><summary>Show the solution</summary>
+<pre><code><span class="k">from</span> transformers <span class="k">import</span> AutoTokenizer, AutoModelForCausalLM
+
+name = <span class="s">"HuggingFaceTB/SmolLM2-360M"</span>
+tok = AutoTokenizer.from_pretrained(name)
+model = AutoModelForCausalLM.from_pretrained(
+    name, dtype=torch.float32, attn_implementation=<span class="s">"eager"</span>)
+torch.set_grad_enabled(<span class="k">False</span>)          <span class="c"># we only look, we do not train</span>
+
+<span class="k">def</span> <span class="f">patterns</span>(ids):
+    out = model(ids, output_attentions=<span class="k">True</span>)
+    <span class="k">return</span> torch.stack(out.attentions)[:, <span class="n">0</span>]
+
+text = <span class="s">"My friend Harry Potter has a small dog. The dog loves Harry"</span>
+ids = tok(text, return_tensors=<span class="s">"pt"</span>).input_ids
+A = patterns(ids)
+print(<span class="s">"layers, heads, looks, looked at:"</span>, A.shape)
+
+first = A[:, :, <span class="n">1</span>:, <span class="n">0</span>]  <span class="c"># all layers, all heads, rows from 1 on, column 0</span>
+print(<span class="s">"weight on the first token:"</span>, round(first.mean().item(), <span class="n">2</span>))
+
+<span class="c"># put all patterns side by side, with thin lines between them</span>
+tiles = torch.nn.functional.pad(A, (<span class="n">0</span>, <span class="n">2</span>, <span class="n">0</span>, <span class="n">2</span>), value=<span class="n">0.25</span>)
+n = tiles.shape[-<span class="n">1</span>]
+poster = tiles.permute(<span class="n">1</span>, <span class="n">2</span>, <span class="n">0</span>, <span class="n">3</span>).reshape(<span class="n">15</span> * n, <span class="n">32</span> * n)
+plt.figure(figsize=(<span class="n">12</span>, <span class="n">5.8</span>))
+plt.imshow(poster, cmap=<span class="s">"Blues"</span>, vmin=<span class="n">0</span>, vmax=<span class="n">1</span>)
+plt.axis(<span class="s">"off"</span>)
+plt.title(<span class="s">"480 heads: one column per layer, one row per head"</span>)
+plt.show()</code></pre>
+</details>
+<div class="task-see"><b>You should see</b>
+<p>Each tile is one head, drawn like your picture in step 1. After the first few layers, most tiles look the same: one dark line at the left edge and almost nothing else. That line is the first token, the attention sink from the chapter. About two thirds of all the weight goes there.</p>
+<pre class="task-out">layers, heads, looks, looked at: torch.Size([32, 15, 13, 13])
+weight on the first token: 0.66</pre>
+<img class="task-img" src="tasks/img/05-3.png" alt="480 tiny patterns. Most have one dark line at the left edge, a few have a diagonal line" loading="lazy">
+<p>So do most heads do nothing? Or do they wait for something?</p>
+</div>
+</li>
+<li>
+<div class="ms-title">Set a trap</div>
+<p>We want heads that copy. So give the model something it can only solve by copying: 50 random tokens, and then the same 50 again.</p>
+<p>Say a token stands at position <code>t</code> in the second copy. The first time, it stood at <code>t - 50</code>. A copying head looks at the token that came right after that. Where is it?</p>
+<pre><code>torch.manual_seed(<span class="n">0</span>)
+twice = torch.randint(<span class="n">0</span>, <span class="n">49152</span>, (<span class="n">1</span>, <span class="n">50</span>)).repeat(<span class="n">1</span>, <span class="n">2</span>)
+A2 = patterns(twice)
+
+t = torch.arange(<span class="n">50</span>, <span class="n">100</span>)          <span class="c"># all positions in the second copy</span>
+target = ...  <span class="c"># the position that came next the first time</span>
+score = A2[:, :, t, target].mean(dim=-<span class="n">1</span>)       <span class="c"># one score per head</span>
+
+plt.figure(figsize=(<span class="n">9</span>, <span class="n">4.6</span>))
+plt.imshow(score.T, cmap=<span class="s">"magma"</span>, vmin=<span class="n">0</span>, vmax=<span class="n">1</span>)
+plt.xlabel(<span class="s">"layer"</span>)
+plt.ylabel(<span class="s">"head"</span>)
+plt.colorbar(label=<span class="s">"weight on the token to copy"</span>, shrink=<span class="n">0.8</span>)
+plt.title(<span class="s">"The copying heads"</span>)
+plt.show()
+
+best = score.flatten().argsort(descending=<span class="k">True</span>).tolist()
+heads = [divmod(i, <span class="n">15</span>) <span class="k">for</span> i <span class="k">in</span> best]          <span class="c"># (layer, head) pairs</span>
+<span class="k">for</span> layer, h <span class="k">in</span> heads[:<span class="n">10</span>]:
+    print(<span class="s">"layer"</span>, layer, <span class="s">"head"</span>, h, <span class="s">" score"</span>, round(score[layer, h].item(), <span class="n">2</span>))</code></pre>
+<details class="deep-dive task-solution"><summary>Show the solution</summary>
+<pre><code>torch.manual_seed(<span class="n">0</span>)
+twice = torch.randint(<span class="n">0</span>, <span class="n">49152</span>, (<span class="n">1</span>, <span class="n">50</span>)).repeat(<span class="n">1</span>, <span class="n">2</span>)
+A2 = patterns(twice)
+
+t = torch.arange(<span class="n">50</span>, <span class="n">100</span>)          <span class="c"># all positions in the second copy</span>
+target = t - <span class="n">50</span> + <span class="n">1</span>  <span class="c"># the position that came next the first time</span>
+score = A2[:, :, t, target].mean(dim=-<span class="n">1</span>)       <span class="c"># one score per head</span>
+
+plt.figure(figsize=(<span class="n">9</span>, <span class="n">4.6</span>))
+plt.imshow(score.T, cmap=<span class="s">"magma"</span>, vmin=<span class="n">0</span>, vmax=<span class="n">1</span>)
+plt.xlabel(<span class="s">"layer"</span>)
+plt.ylabel(<span class="s">"head"</span>)
+plt.colorbar(label=<span class="s">"weight on the token to copy"</span>, shrink=<span class="n">0.8</span>)
+plt.title(<span class="s">"The copying heads"</span>)
+plt.show()
+
+best = score.flatten().argsort(descending=<span class="k">True</span>).tolist()
+heads = [divmod(i, <span class="n">15</span>) <span class="k">for</span> i <span class="k">in</span> best]          <span class="c"># (layer, head) pairs</span>
+<span class="k">for</span> layer, h <span class="k">in</span> heads[:<span class="n">10</span>]:
+    print(<span class="s">"layer"</span>, layer, <span class="s">"head"</span>, h, <span class="s">" score"</span>, round(score[layer, h].item(), <span class="n">2</span>))</code></pre>
+</details>
+<div class="task-see"><b>You should see</b>
+<p>Almost everything is dark, but a few heads light up. Nine of the 480 heads put more than half of their weight on exactly the right token. They all sit in layers 17 to 24.</p>
+<img class="task-img" src="tasks/img/05-4.png" alt="A dark map of 32 layers and 15 heads with nine bright cells between layers 17 and 24" loading="lazy">
+<pre class="task-out">layer 24 head 10  score 0.93
+layer 17 head 7  score 0.89
+layer 18 head 11  score 0.87
+layer 17 head 8  score 0.85
+layer 18 head 10  score 0.81
+layer 24 head 0  score 0.79
+layer 24 head 11  score 0.79
+layer 20 head 8  score 0.76
+layer 20 head 6  score 0.59
+layer 24 head 2  score 0.4</pre>
+</div>
+</li>
+<li>
+<div class="ms-title">Watch it work</div>
+<p>Now look at the best head on our sentence. The last word is Harry, for the second time. Where does it look?</p>
+<pre><code>layer, h = heads[<span class="n">0</span>]
+words = [tok.decode([i]) <span class="k">for</span> i <span class="k">in</span> ids[<span class="n">0</span>]]
+draw(A[layer, h], words, <span class="s">f"</span><span class="s">Layer </span>{layer}<span class="s">, head </span>{h}<span class="s">"</span>)</code></pre>
+<div class="task-see"><b>You should see</b>
+<p>Read it from top to bottom. Row after row, this head stares at the first token, like all the boring ones. Then Harry comes for the second time. Now almost all the weight jumps to Potter, the word that came after the first Harry.</p>
+<img class="task-img" src="tasks/img/05-5.png" alt="The pattern of layer 24, head 10. All rows look at the first word, but the last row looks at Potter" loading="lazy">
+<p>So the head was not useless. It had nothing to copy, and it parked its weight on the sink until it did.</p>
+</div>
+</li>
+<li>
+<div class="ms-title">Turn them off</div>
+<p>Do these heads really do the copying? Turn them off and see. A hook is a small function that can change numbers inside the model while it runs. Ours sets the output of one head to zero, just before W_O mixes the heads.</p>
+<p>To be fair, we also turn off random heads. At the end we try two names: Harry Potter and Harry Lemon. Which one will the model forget?</p>
+<pre><code><span class="k">def</span> <span class="f">run</span>(x, off):
+    hooks = []
+    <span class="k">for</span> layer, h <span class="k">in</span> off:
+        <span class="k">def</span> <span class="f">mute</span>(module, args, h=h):
+            z = args[<span class="n">0</span>].clone()     <span class="c"># 15 heads side by side, 64 numbers each</span>
+            mine = ...  <span class="c"># slice(from, to) for head h</span>
+            z[:, :, mine] = <span class="n">0</span>
+            <span class="k">return</span> (z,)
+        mixer = model.model.layers[layer].self_attn.o_proj      <span class="c"># W_O</span>
+        hooks.append(mixer.register_forward_pre_hook(mute))
+    logits = model(x).logits
+    <span class="k">for</span> hook <span class="k">in</span> hooks: hook.remove()        <span class="c"># everything back to normal</span>
+    <span class="k">return</span> logits
+
+new = torch.randint(<span class="n">0</span>, <span class="n">49152</span>, (<span class="n">4</span>, <span class="n">50</span>)).repeat(<span class="n">1</span>, <span class="n">2</span>)    <span class="c"># 4 new lists, twice</span>
+
+<span class="k">def</span> <span class="f">copied</span>(off):
+    guess = run(new, off)[:, <span class="n">50</span>:-<span class="n">1</span>].argmax(dim=-<span class="n">1</span>)
+    <span class="k">return</span> (guess == new[:, <span class="n">51</span>:]).float().mean().item()
+
+mixed = [heads[i] <span class="k">for</span> i <span class="k">in</span> torch.randperm(<span class="n">480</span>).tolist()]
+plt.figure(figsize=(<span class="n">7</span>, <span class="n">4</span>))
+<span class="k">for</span> group, color <span class="k">in</span> [(mixed, <span class="s">"#5a6b8c"</span>), (heads, <span class="s">"#d64545"</span>)]:
+    plt.plot([copied(group[:c]) <span class="k">for</span> c <span class="k">in</span> range(<span class="n">11</span>)], <span class="s">"o-"</span>, color=color)
+plt.legend([<span class="s">"random heads off"</span>, <span class="s">"best copying heads off"</span>])
+plt.xlabel(<span class="s">"number of heads turned off (of 480)"</span>)
+plt.ylabel(<span class="s">"share of tokens copied right"</span>)
+plt.ylim(<span class="n">0</span>, <span class="n">1</span>)
+plt.show()
+
+<span class="k">for</span> word <span class="k">in</span> [<span class="s">"Potter"</span>, <span class="s">"Lemon"</span>]:
+    x = tok(text.replace(<span class="s">"Potter"</span>, word), return_tensors=<span class="s">"pt"</span>).input_ids
+    i = tok(<span class="s">" "</span> + word).input_ids[<span class="n">0</span>]
+    <span class="k">for</span> off <span class="k">in</span> [[], heads[:<span class="n">5</span>]]:
+        p = torch.softmax(run(x, off)[<span class="n">0</span>, -<span class="n">1</span>], dim=-<span class="n">1</span>)
+        print(<span class="s">f"</span><span class="s">Harry </span>{word}<span class="s">, </span>{len(off)}<span class="s"> heads off: </span>{p[i].item():<span class="s">.2f</span>}<span class="s">"</span>)</code></pre>
+<details class="deep-dive task-solution"><summary>Show the solution</summary>
+<pre><code><span class="k">def</span> <span class="f">run</span>(x, off):
+    hooks = []
+    <span class="k">for</span> layer, h <span class="k">in</span> off:
+        <span class="k">def</span> <span class="f">mute</span>(module, args, h=h):
+            z = args[<span class="n">0</span>].clone()     <span class="c"># 15 heads side by side, 64 numbers each</span>
+            mine = slice(<span class="n">64</span> * h, <span class="n">64</span> * h + <span class="n">64</span>)  <span class="c"># slice(from, to) for head h</span>
+            z[:, :, mine] = <span class="n">0</span>
+            <span class="k">return</span> (z,)
+        mixer = model.model.layers[layer].self_attn.o_proj      <span class="c"># W_O</span>
+        hooks.append(mixer.register_forward_pre_hook(mute))
+    logits = model(x).logits
+    <span class="k">for</span> hook <span class="k">in</span> hooks: hook.remove()        <span class="c"># everything back to normal</span>
+    <span class="k">return</span> logits
+
+new = torch.randint(<span class="n">0</span>, <span class="n">49152</span>, (<span class="n">4</span>, <span class="n">50</span>)).repeat(<span class="n">1</span>, <span class="n">2</span>)    <span class="c"># 4 new lists, twice</span>
+
+<span class="k">def</span> <span class="f">copied</span>(off):
+    guess = run(new, off)[:, <span class="n">50</span>:-<span class="n">1</span>].argmax(dim=-<span class="n">1</span>)
+    <span class="k">return</span> (guess == new[:, <span class="n">51</span>:]).float().mean().item()
+
+mixed = [heads[i] <span class="k">for</span> i <span class="k">in</span> torch.randperm(<span class="n">480</span>).tolist()]
+plt.figure(figsize=(<span class="n">7</span>, <span class="n">4</span>))
+<span class="k">for</span> group, color <span class="k">in</span> [(mixed, <span class="s">"#5a6b8c"</span>), (heads, <span class="s">"#d64545"</span>)]:
+    plt.plot([copied(group[:c]) <span class="k">for</span> c <span class="k">in</span> range(<span class="n">11</span>)], <span class="s">"o-"</span>, color=color)
+plt.legend([<span class="s">"random heads off"</span>, <span class="s">"best copying heads off"</span>])
+plt.xlabel(<span class="s">"number of heads turned off (of 480)"</span>)
+plt.ylabel(<span class="s">"share of tokens copied right"</span>)
+plt.ylim(<span class="n">0</span>, <span class="n">1</span>)
+plt.show()
+
+<span class="k">for</span> word <span class="k">in</span> [<span class="s">"Potter"</span>, <span class="s">"Lemon"</span>]:
+    x = tok(text.replace(<span class="s">"Potter"</span>, word), return_tensors=<span class="s">"pt"</span>).input_ids
+    i = tok(<span class="s">" "</span> + word).input_ids[<span class="n">0</span>]
+    <span class="k">for</span> off <span class="k">in</span> [[], heads[:<span class="n">5</span>]]:
+        p = torch.softmax(run(x, off)[<span class="n">0</span>, -<span class="n">1</span>], dim=-<span class="n">1</span>)
+        print(<span class="s">f"</span><span class="s">Harry </span>{word}<span class="s">, </span>{len(off)}<span class="s"> heads off: </span>{p[i].item():<span class="s">.2f</span>}<span class="s">"</span>)</code></pre>
+</details>
+<div class="task-see"><b>You should see</b>
+<p>Turn off 10 random heads, and almost nothing changes. Turn off the best 5 copying heads, and the model can hardly copy at all. That is 5 heads out of 480.</p>
+<img class="task-img" src="tasks/img/05-6.png" alt="The line for random heads stays flat near 0.9. The line for copying heads falls almost to zero after five heads" loading="lazy">
+<p>The numbers below are the chance the model gives to the right last name.</p>
+<pre class="task-out">Harry Potter, 0 heads off: 0.35
+Harry Potter, 5 heads off: 0.32
+Harry Lemon, 0 heads off: 0.28
+Harry Lemon, 5 heads off: 0.00</pre>
+<p>Harry Lemon is gone, but Harry Potter survives. A likely reason: the model met Harry Potter many times in its training texts. It has probably never met Harry Lemon, so it has to copy.</p>
+</div>
+</li>
+</ol>
+<h3>Play with it</h3>
+<ul><li><strong>Use your own names.</strong> Change <code>text</code>. Take a friend’s first name and invent a last name. End the text with the first name.</li><li><strong>Move the sink.</strong> Start the sentence with a different word, for example “Banana.” Does the dark line stay at the left edge?</li><li><strong>Change the length.</strong> Repeat 5 tokens, or 200, instead of 50. When does the model copy better?</li><li><strong>Find the helpers.</strong> The chapter says that copying takes two heads, and that the earlier one looks one token back. Score all heads with <code>A2[:, :, t, t - 1]</code>. Then turn off the best ones before layer 17. What happens to the copying?</li><li><strong>A forgetful writer.</strong> Keep the hooks on and let the model write a story with <code>model.generate</code>. Can it still write? What can it no longer do?</li></ul>
+<p>You opened a real model, found the few heads that copy, and checked it by turning them off. Researchers find induction heads in bigger LLMs too. They seem to help a model use what is in your prompt: a name, a variable in your code, or an example you gave it.</p>
+<p class="small muted">Want something much bigger? The <a href="advanced-projects.html#adv-05">advanced project</a> for this chapter takes days, not an hour.</p>
+</section>
+<!--/task:05-->
+
+<section>
+<h2 id="further-reading">Further reading</h2>
 <ul>
 <li>Vaswani et al., <a href="https://arxiv.org/abs/1706.03762">Attention Is All You Need</a> (2017): the original transformer, scaled dot-product and multi-head attention.</li>
 <li>Su et al., <a href="https://arxiv.org/abs/2104.09864">RoFormer: Enhanced Transformer with Rotary Position Embedding</a> (2021).</li>

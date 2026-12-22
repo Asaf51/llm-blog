@@ -64,35 +64,55 @@
 <header class="chapter-head">
   <div class="kicker">Part I · Chapter 1</div>
   <h1>The Big Picture: what an LLM actually is</h1>
-  <p class="lede">A large language model is one function, called in a loop, whose behavior lives in 16&#160;GB of learned numbers. This chapter gives you a precise mental model of that function, the loop, those numbers, and the map of everything that the rest of the blog fills in.</p>
+  <p class="lede">A large language model (LLM) is one function that runs again and again in a loop. Its skill comes from a big set of learned numbers, 16 GB in our example model. This chapter gives you a simple picture of all the parts, so every later chapter has a place to fit.</p>
 </header>
 
 <div class="tldr">
-  <div class="tldr-title">In this chapter</div>
+  <div class="tldr-title">What you will learn</div>
   <ul>
-    <li>An LLM maps a sequence of tokens to a probability for every possible next token. Nothing more.</li>
-    <li>Text comes out of a loop: predict, sample, append, repeat, stop. You will watch Llama&#160;3.1&#160;8B do it with its real probabilities.</li>
-    <li>A model is a few hundred lines of code plus billions of learned numbers. You will see the actual files, tensor names and sizes.</li>
-    <li>Training finds the numbers once, at enormous cost. Inference uses them, read-only, for every request.</li>
-    <li>The pipeline map: every stage from text to text, each linked to the chapter that explains it.</li>
-    <li>Why "just predicting the next token" produces real capability, and where that argument stops.</li>
-    <li><strong>Build it:</strong> read Llama&#160;3.1&#160;8B's safetensors files by hand, wrap them as the function <var>f</var>, write the generation loop yourself, then turn that loop into <code>llmzip</code>, a lossless compressor that stores each token in about &#8722;log<sub>2</sub>&#160;<var>p</var> bits.</li>
+    <li>What an LLM does: it reads text and gives a probability for every possible next piece.</li>
+    <li>How a short loop turns those predictions into whole sentences.</li>
+    <li>What is inside a model: a little code and billions of learned numbers.</li>
+    <li>How training finds those numbers, and how that differs from using them.</li>
+    <li>Why predicting the next word leads to real skills, and where that stops.</li>
+    <li>How to read this book.</li>
   </ul>
+  <p>Boxes marked “Go deeper” hold extra details. You can skip all of them and still follow the rest of the book.</p>
 </div>
 
 <section>
-<h2>One function: tokens in, probabilities out</h2>
+<h2 id="one-function-tokens-in-probabilities-out">One function: tokens in, probabilities out</h2>
 
-<p>Remove the chat window, the API and the GPU cluster, and an LLM is one mathematical function. You give it a sequence of tokens. It gives back a probability for every token that could come next. Everything else in this blog is about how that function is computed, how its numbers were found, or how to call it quickly and cheaply. If machine learning or its math is new to you, the Primer before this chapter (starting at <a href="p1-machine-learning.html">Primer&#160;1</a>) teaches the basics that later chapters assume.</p>
+<p>An LLM is one function. You give it some text. It gives you a probability for every piece of text that could come next.</p>
 
-<p>A <strong>token</strong> is a short piece of text, usually a word or part of a word, identified by an integer ID (<a href="03-tokens.html">Chapter 3</a> shows how text is split). The set of all tokens a model knows is its <strong>vocabulary</strong>. Llama&#160;3 has 128,256 of them. Our running sentence, <code>"The cat sat on the"</code>, is five tokens: <span class="tok">The</span> <span class="tok">&#9251;cat</span> <span class="tok">&#9251;sat</span> <span class="tok">&#9251;on</span> <span class="tok">&#9251;the</span>, with IDs 791, 8415, 7731, 389 and 279. (The <span class="tok">&#9251;</span> marks a leading space, which belongs to the token.)</p>
+<p>The chat window, the API and the GPUs (the chips that run the model) are all built around that function. The rest of this book explains how it is computed, how its numbers were found, and how to run it quickly and cheaply.</p>
 
-<div class="formula">
-  <var>f</var>(<var>x</var><sub>1</sub>, &#8230;, <var>x</var><sub><var>n</var></sub>) = <var>p</var> &#8712; &#8477;<sup><var>V</var></sup>, &#160; <var>p</var><sub><var>i</var></sub> = P(<var>x</var><sub><var>n</var>+1</sub> = <var>i</var> &#8739; <var>x</var><sub>1</sub>, &#8230;, <var>x</var><sub><var>n</var></sub>), &#160; &#8721;<sub><var>i</var></sub> <var>p</var><sub><var>i</var></sub> = 1
-  <span class="where">where <var>x</var><sub>1</sub>&#8230;<var>x</var><sub><var>n</var></sub> are the token IDs of the input (the <em>context</em>), <var>n</var> is how many there are, <var>V</var> is the vocabulary size (128,256), and <var>p</var><sub><var>i</var></sub> is the probability that the next token is token <var>i</var>. Every <var>p</var><sub><var>i</var></sub> is between 0 and 1 and together they sum to 1.</span>
+<p>New to machine learning or its math? Start with <a href="p1-machine-learning.html">Primer 1</a>.</p>
+
+<h3>The input: tokens</h3>
+
+<p>The model reads text in small pieces called <strong>tokens</strong>. A token is usually a word or part of a word. Every token has its own number, called its ID.</p>
+
+<p>All the tokens a model knows form its <strong>vocabulary</strong>. Llama 3 has 128,256 of them. <a href="03-tokens.html">Chapter 3</a> shows how text is split.</p>
+
+<p>Here is the sentence we use in the whole book: <code>"The cat sat on the"</code>. It has five tokens:</p>
+
+<div class="table-wrap">
+<table class="data">
+  <tr><th>Token</th><td><span class="tok">The</span></td><td><span class="tok">␣cat</span></td><td><span class="tok">␣sat</span></td><td><span class="tok">␣on</span></td><td><span class="tok">␣the</span></td></tr>
+  <tr><th>ID</th><td>791</td><td>8415</td><td>7731</td><td>389</td><td>279</td></tr>
+</table>
 </div>
 
-<p>Here is that function evaluated for real. I ran the published Llama&#160;3.1&#160;8B base weights on the five tokens above, using my own NumPy code (numbers rounded). One evaluation of <var>f</var> like this is called a <em>forward pass</em>.</p>
+<p>The sign <span class="tok">␣</span> stands for a space, which belongs to the token.</p>
+
+<h3>The output: probabilities</h3>
+
+<p>Our example model is Meta’s Llama 3.1 8B. The “8B” means about 8 billion learned numbers. We use the <strong>base</strong> version, which continues text and is not trained to chat.</p>
+
+<p>We give it the five tokens. It returns 128,256 probabilities, one for each token in its vocabulary. Each one is between 0 and 1, and together they add up to 1. A set of probabilities like this is called a <strong>distribution</strong>.</p>
+
+<p>One run of the function is called a <strong>forward pass</strong>. Figure 1.1 shows a real one. We call the function <var>f</var>.</p>
 
 <figure>
 <svg viewBox="0 0 800 300" role="img" aria-label="Five input tokens enter the function Llama 3.1 8B, which outputs probabilities: mat 75.5 percent, matt 0.9, hat 0.8, dog 0.8, window 0.7, all other tokens 21.2 percent.">
@@ -134,34 +154,41 @@
   <text x="510" y="282" font-size="15" fill="#1d2433">128,256 numbers that sum to 1</text>
   <text x="20" y="282" font-size="15" fill="#687084">n = 5 tokens (plus a begin-of-text marker, Ch. 3)</text>
 </svg>
-<figcaption><span class="fig-label">Figure 1.1</span> — The whole interface of an LLM. Real output of Llama&#160;3.1&#160;8B (base) for the running sentence, computed from the published BF16 weights. Most of the probability goes to <span class="tok">&#9251;mat</span>; the rest is spread thinly over a very long tail.</figcaption>
+<figcaption><span class="fig-label">Figure 1.1</span> — What goes into an LLM and what comes out. These are real, rounded results from Llama 3.1 8B (base), computed from the published weights with my own NumPy code. Most of the probability goes to <span class="tok">␣mat</span>, and the rest is spread thinly over a very long list.</figcaption>
 </figure>
 
-<p>Three properties of this function shape everything that follows.</p>
+<p>Three facts to remember:</p>
 <ul>
-  <li><strong>It outputs a distribution, not text.</strong> Turning probabilities into words is a separate, tiny piece of code (next section).</li>
-  <li><strong>It is deterministic.</strong> Same tokens and same weights give the same probabilities (up to floating-point rounding effects that <a href="14-sampling.html">Chapter 14</a> explains). Randomness enters only when a token is chosen.</li>
-  <li><strong>It is stateless.</strong> The function sees only the tokens you pass in. It has no memory of earlier calls. A chat "remembers" because the client sends the whole conversation every time. The maximum number of tokens it can accept is the <strong>context window</strong>: 131,072 for Llama&#160;3.1.</li>
+  <li><strong>It gives probabilities, not text.</strong> A separate, tiny piece of code chooses the word. The next section shows it.</li>
+  <li><strong>It is deterministic.</strong> The same input gives the same probabilities, apart from tiny rounding effects (<a href="14-sampling.html">Chapter 14</a>). Randomness only enters when we choose a token.</li>
+  <li><strong>It has no memory.</strong> It sees only the tokens you pass in. A chat “remembers” because the app sends the whole conversation again every time.</li>
 </ul>
 
-<aside class="callout deep"><div class="callout-title">Low-level view</div>
-<p>The raw output is a vector of 128,256 scores called <em>logits</em>, one per token, which a function called softmax turns into probabilities (<a href="04-neural-net-toolkit.html">Chapter 4</a>). In FP32 that vector is 128,256 &#215; 4&#160;B = 513,024 bytes per position. Computing it for one token costs about 2&#160;&#215;&#160;8.03&#160;billion &#8776; 16&#160;GFLOP, two floating-point operations (a multiply and an add) per parameter (<a href="06-transformer.html">Chapter 6</a> derives this).</p>
-</aside>
+<p>The tokens you pass in are called the <strong>context</strong>. There is a limit on how many fit, called the <strong>context window</strong>. For Llama 3.1 it is 131,072 tokens.</p>
 
+<details class="deep-dive"><summary>Go deeper: the function as a formula, and what one call costs</summary>
+<p>In math, the function takes <var>n</var> token IDs and returns one probability per vocabulary entry:</p>
+<div class="formula">
+  <var>f</var>(<var>x</var><sub>1</sub>, …, <var>x</var><sub><var>n</var></sub>) = <var>p</var> ∈ ℝ<sup><var>V</var></sup>, &nbsp; <var>p</var><sub><var>i</var></sub> = P(<var>x</var><sub><var>n</var>+1</sub> = <var>i</var> ∣ <var>x</var><sub>1</sub>, …, <var>x</var><sub><var>n</var></sub>), &nbsp; ∑<sub><var>i</var></sub> <var>p</var><sub><var>i</var></sub> = 1
+  <span class="where"><var>x</var><sub>1</sub>…<var>x</var><sub><var>n</var></sub>: the token IDs of the context. <var>n</var>: how many there are. <var>V</var>: the vocabulary size (128,256). <var>p</var><sub><var>i</var></sub>: the probability that the next token is token <var>i</var>.</span>
+</div>
+<p>Read the middle part as: “<var>p</var><sub><var>i</var></sub> is the probability that the next token is <var>i</var>, given all the tokens so far”.</p>
+<p>The model first computes 128,256 raw scores, called <em>logits</em>. In the FP32 number format, each score takes 4 bytes. That is 128,256 × 4 B = 513,024 bytes for each position in the text.</p>
+<p>A FLOP is one add or one multiply. Each parameter (learned number) costs about two of them per token: a multiply and an add. So one token costs about 2 × 8.03 billion ≈ 16 GFLOP, or 16 billion operations. <a href="06-transformer.html">Chapter 6</a> shows where this comes from.</p>
+</details>
 </section>
 
 <section>
-<h2>The generation loop</h2>
+<h2 id="the-generation-loop">The generation loop</h2>
 
-<p>A function that predicts one token cannot write a paragraph. A loop can. Every LLM product, from autocomplete to a coding agent, runs this loop:</p>
+<p>A function that predicts one token cannot write a paragraph. A loop can. Every LLM product runs this loop, from autocomplete to a coding agent:</p>
 <ol>
-  <li><strong>Predict.</strong> Run <var>f</var> on the current context to get the distribution over the next token.</li>
-  <li><strong>Sample.</strong> Choose one token from that distribution. Always taking the most likely token is <em>greedy decoding</em>. Drawing at random in proportion to the probabilities is <em>sampling</em>. Settings such as temperature reshape the distribution before the draw (<a href="14-sampling.html">Chapter 14</a>).</li>
+  <li><strong>Predict.</strong> Run <var>f</var> on the context to get the probabilities for the next token.</li>
+  <li><strong>Sample.</strong> Choose one token, using those probabilities.</li>
   <li><strong>Append.</strong> Add the chosen token to the end of the context.</li>
-  <li><strong>Repeat</strong> from step 1 with the longer context.</li>
-  <li><strong>Stop</strong> when the model emits a special end-of-text token, when a length limit (<code>max_tokens</code>) is reached, or when a chosen stop string appears.</li>
+  <li><strong>Repeat.</strong> Go back to step 1 with the longer context.</li>
+  <li><strong>Stop</strong> at a special end-of-text token, at a length limit (<code>max_tokens</code>), or at a stop text that you chose.</li>
 </ol>
-<p>This is <strong>autoregressive</strong> generation: each output becomes part of the next input. The model never plans a sentence and then writes it. It only ever chooses the next token, and the loop strings those choices together.</p>
 
 <figure>
 <svg viewBox="0 20 800 265" role="img" aria-label="The autoregressive loop: predict, sample, append, check whether to stop; if not, predict again. A token moves around the loop.">
@@ -197,10 +224,18 @@
     <text x="220" y="268" text-anchor="middle">end-of-text token? max_tokens? stop string?</text>
   </g>
 </svg>
-<figcaption><span class="fig-label">Figure 1.2</span> — The autoregressive loop. The gold dot is one token's trip: it is predicted, chosen, appended, and becomes part of the input for the next prediction.</figcaption>
+<figcaption><span class="fig-label">Figure 1.2</span> — The generation loop. The gold dot is one token. It is predicted, chosen, added, and then used as input.</figcaption>
 </figure>
 
-<p>In code, the whole loop is a few lines. Real engines avoid recomputing the old tokens on every iteration (the KV cache, <a href="12-kv-cache.html">Chapter 12</a>), but the logic is exactly this:</p>
+<p>Each output becomes part of the next input. This is called <strong>autoregressive</strong> generation. The model does not plan a sentence and then write it. It only ever chooses the next token.</p>
+
+<p>Step 2 can work in two basic ways:</p>
+<ul>
+  <li><strong>Greedy decoding:</strong> always take the most likely token.</li>
+  <li><strong>Sampling:</strong> draw at random, so that likely tokens are picked more often. Settings such as <em>temperature</em> change the probabilities before the draw (<a href="14-sampling.html">Chapter 14</a>).</li>
+</ul>
+
+<p>In code, the loop is a few lines. Real systems also save old work instead of redoing it (<a href="12-kv-cache.html">Chapter 12</a>), but the logic is the same:</p>
 
 <pre><code><span class="k">def</span> <span class="f">generate</span>(model, ids, max_tokens):
     <span class="k">for</span> _ <span class="k">in</span> <span class="f">range</span>(max_tokens):
@@ -211,7 +246,7 @@
         ids.<span class="f">append</span>(next_id)            <span class="c"># the output becomes input</span>
         <span class="k">yield</span> next_id                   <span class="c"># stream it to the user</span></code></pre>
 
-<p>Here is the loop running on Llama&#160;3.1&#160;8B for eight steps, with the model's real probabilities at each step. At step 2 the sampler picks <span class="tok">.</span> even though it had only 12%. A random draw does that, and it is why the same prompt can give different answers even though <var>f</var> itself is deterministic.</p>
+<p>Now watch the loop run for eight steps. Look closely at step 2. The random draw picks <span class="tok">.</span> even though it had only 12%. This is why the same prompt (the text you send) can give different answers, although <var>f</var> itself is deterministic.</p>
 
 <figure class="stepper fig-ar" data-steps="8" data-interval="3000">
 <svg viewBox="0 0 900 350" role="img" aria-label="Eight steps of generation by Llama 3.1 8B starting from The cat sat on the. At each step the top five next-token probabilities are shown and the picked token is appended to the context.">
@@ -408,21 +443,25 @@
   <text data-step-only="8" x="125" y="216" text-anchor="middle" font-size="15" fill="#687084">pass 8: 12 tokens in</text>
 </svg>
 <div class="step-captions">
-  <p data-step-only="1"><b>Step 1.</b> The input is the 5 prompt tokens. One forward pass gives the distribution: <span class="tok">&#9251;mat</span> has 75.5%. It is picked and appended to the context.</p>
-  <p data-step-only="2"><b>Step 2.</b> Now 6 tokens go in, and the model is much less sure: <span class="tok">&#9251;is</span> 28.7% (as in "The cat sat on the mat is a classic sentence"), a period plus newline 17.7%, a plain period 12.0%. The random draw lands on the period, the third choice.</p>
-  <p data-step-only="3"><b>Step 3.</b> A new sentence starts. <span class="tok">&#9251;The</span> gets 38.9%; the other 61% is spread over thousands of other openings.</p>
-  <p data-step-only="4"><b>Step 4.</b> <span class="tok">&#9251;dog</span> 37.4%, <span class="tok">&#9251;cat</span> 16.3%, <span class="tok">&#9251;mat</span> 11.1%. The model starts to echo the shape of the first sentence.</p>
-  <p data-step-only="5"><b>Step 5.</b> <span class="tok">&#9251;sat</span> 50.8%. The pattern from the context gets stronger.</p>
-  <p data-step-only="6"><b>Step 6.</b> <span class="tok">&#9251;on</span> 93.7%. Some steps are nearly forced.</p>
-  <p data-step-only="7"><b>Step 7.</b> <span class="tok">&#9251;the</span> 99.2%. Here greedy and random sampling would almost always agree.</p>
-  <p data-step-only="8"><b>Step 8.</b> <span class="tok">&#9251;log</span> 30.3%, <span class="tok">&#9251;rug</span> 21.9%: rhymes with "mat". We set <code>max_tokens</code> = 8, so the loop stops with "The cat sat on the mat. The dog sat on the log".</p>
+  <p data-step-only="1"><b>Step 1.</b> The 5 prompt tokens go in. <span class="tok">␣mat</span> gets 75.5%. It is picked and added.</p>
+  <p data-step-only="2"><b>Step 2.</b> Now 6 tokens go in, and the model is much less sure. <span class="tok">␣is</span> has 28.7%, as in “The cat sat on the mat is a classic sentence”. A period with a newline has 17.7%, and a plain period has 12.0%. The draw picks the plain period, the third choice.</p>
+  <p data-step-only="3"><b>Step 3.</b> A new sentence starts. <span class="tok">␣The</span> gets 38.9%. The other 61% is spread over thousands of other openings.</p>
+  <p data-step-only="4"><b>Step 4.</b> <span class="tok">␣dog</span> has 37.4%, <span class="tok">␣cat</span> 16.3% and <span class="tok">␣mat</span> 11.1%. The model starts to repeat the shape of the first sentence.</p>
+  <p data-step-only="5"><b>Step 5.</b> <span class="tok">␣sat</span> has 50.8%. The pattern gets stronger.</p>
+  <p data-step-only="6"><b>Step 6.</b> <span class="tok">␣on</span> has 93.7%. Some steps leave almost no choice.</p>
+  <p data-step-only="7"><b>Step 7.</b> <span class="tok">␣the</span> has 99.2%. Greedy decoding and sampling would almost always agree here.</p>
+  <p data-step-only="8"><b>Step 8.</b> <span class="tok">␣log</span> has 30.3% and <span class="tok">␣rug</span> 21.9%. Both echo “mat” from the first sentence. We set <code>max_tokens</code> = 8, so the loop stops with “The cat sat on the mat. The dog sat on the log”.</p>
 </div>
-<figcaption><span class="fig-label">Figure 1.3</span> &#8212; The autoregressive loop with real numbers from Llama&#160;3.1&#160;8B (base, BF16 weights, my NumPy forward pass, rounded). Each step is one complete call of <var>f</var> on the whole context. Use the buttons or the arrow keys to step.</figcaption>
+<figcaption><span class="fig-label">Figure 1.3</span> &#8212; The loop with real, rounded numbers from Llama 3.1 8B (base). Each step is one full call of <var>f</var> on the whole context. Use the buttons or the arrow keys.</figcaption>
 </figure>
 
-<p>Two things to notice. The model's confidence swings from near-certain (99.2% for <span class="tok">&#9251;the</span>) to wide open (39% for the top choice after a period). And from step 4 on, it copies the pattern of its own context. Using the context like this, with no change to the weights, is called <em>in-context learning</em>.</p>
+<p>Two things to notice:</p>
+<ul>
+  <li><strong>The model is sometimes sure and sometimes not.</strong> Its first choice has 99.2% at step 7, but only 39% at step 3, right after a period.</li>
+  <li><strong>It copies patterns from its own context.</strong> From step 4 on, the second sentence follows the first one. Using the context like this, with no change to the learned numbers, is called <em>in-context learning</em>.</li>
+</ul>
 
-<p>Now you be the sampler. The bars are the real top-4 next-token probabilities from Llama&#160;3.1&#160;8B for the text so far. Click a bar to append that token, or let the buttons choose.</p>
+<p>Now it is your turn. The bars show the four most likely next tokens, with real probabilities. Click a bar to add that token, or let the buttons choose. The box writes P(next token | text so far). Read it as “the probability of the next token, given the text so far”.</p>
 
 <div class="widget" id="ch01-sampler">
   <div class="widget-title">Try it: you are the sampler</div>
@@ -436,23 +475,46 @@
     <button type="button" id="ch01-smp-reset">Reset</button>
   </div>
 </div>
-<p class="small muted">Probabilities were precomputed for every path through the top-4 choices, five tokens deep (341 forward passes of the real model). "Sample" draws only among the four shown, in proportion to their probabilities, and ignores the gray remainder; <a href="14-sampling.html">Chapter 14</a> calls that top-<var>k</var> sampling. <span class="tok">&#8629;</span> is a newline token.</p>
+<p class="small muted">You can go five tokens deep. The probabilities come from 341 forward passes, run in advance. “Sample” draws only from the four bars and ignores the gray rest, which is called top-<var>k</var> sampling (<a href="14-sampling.html">Chapter 14</a>). The sign <span class="tok">↵</span> is a newline token.</p>
 
-<aside class="callout deep"><div class="callout-title">Low-level view: the loop is serial</div>
-<p>Token <var>t</var>+1 cannot be computed before token <var>t</var> exists, so generation cannot be parallelized across the output. Each step is a pass through all 8 billion weights. On one H100 GPU, with 3.35&#160;TB/s of memory bandwidth, just reading 16.06&#160;GB of BF16 weights takes about 4.8&#160;ms. So a single sequence can get at most about 3.35&#215;10<sup>12</sup> &#247; 16.06&#215;10<sup>9</sup> &#8776; 209 tokens per second, no matter how fast the arithmetic is. (This is an approximate upper bound; <a href="11-inference.html">Chapter 11</a> refines it and compares it with measured speeds.) Most of inference engineering is about this bound: process the prompt in one parallel pass, cache what can be cached, batch many users so each weight read serves many tokens, and shrink the weights (<a href="11-inference.html">Ch. 11</a>, <a href="12-kv-cache.html">12</a>, <a href="13-quantization.html">13</a>, <a href="15-serving.html">15</a>).</p>
-</aside>
+<details class="deep-dive"><summary>Go deeper: why the loop has a speed limit</summary>
+<p>The loop is serial. A token cannot be computed before the token in front of it exists. So the work for one answer cannot be spread out over its tokens and done at the same time.</p>
+<p>Each step also has to read all 8 billion weights (the learned numbers) from memory. Here is what that means on one H100, the GPU we use as an example in this book:</p>
+<ul>
+<li>The H100 reads its memory at 3.35 TB per second.</li>
+<li>The weights take 16.06 GB in the BF16 format, which uses 2 bytes per number.</li>
+<li>Reading them once takes about 4.8 ms.</li>
+<li>So one sequence gets at most about 3.35×10<sup>12</sup> ÷ 16.06×10<sup>9</sup> ≈ 209 tokens per second. Faster arithmetic does not help.</li>
+</ul>
+<p>This is an approximate upper limit for one sequence. <a href="11-inference.html">Chapter 11</a> makes it more exact and compares it with measured speeds.</p>
+<p>Most of the work on running models fast is about this limit:</p>
+<ul>
+<li>Process the whole prompt in one parallel pass (<a href="11-inference.html">Chapter 11</a>).</li>
+<li>Save results that will be needed again (<a href="12-kv-cache.html">Chapter 12</a>).</li>
+<li>Make the weights smaller (<a href="13-quantization.html">Chapter 13</a>).</li>
+<li>Serve many users together, so that each read of the weights helps many tokens (<a href="15-serving.html">Chapter 15</a>).</li>
+</ul>
+</details>
 </section>
 
 <section>
-<h2>Parameters: the numbers that were learned</h2>
+<h2 id="parameters-the-numbers-that-were-learned">Parameters: the numbers that were learned</h2>
 
-<p>What is inside <var>f</var>? Two things. First, a fixed recipe of operations, mostly matrix multiplications, written by people in a few hundred lines of code. Second, a very large set of numbers that the recipe multiplies by. These are the <strong>parameters</strong>, also called <strong>weights</strong>. Nobody chose them by hand. Training found them, as described two sections below.</p>
+<p>What is inside <var>f</var>? Two things:</p>
+<ul>
+  <li><strong>A recipe.</strong> A fixed list of math steps, written by people in a few hundred lines of code. It is called the <strong>architecture</strong>.</li>
+  <li><strong>Numbers.</strong> Billions of them, which the recipe multiplies by. These are the <strong>parameters</strong>, also called <strong>weights</strong>.</li>
+</ul>
 
-<aside class="callout intuition"><div class="callout-title">Intuition</div>
-<p>Think of the architecture code as an interpreter and the weights as the program it runs. It is a 16&#160;GB program, written by an optimizer instead of a programmer, and nobody can read it line by line. Change the weights and the same code becomes a different model.</p>
+<p>Nobody chose the weights by hand. Training found them.</p>
+
+<aside class="callout intuition"><div class="callout-title">Think of it like this</div>
+<p>The code is like a Python interpreter, and the weights are like the program it runs. Training wrote this 16 GB program, and nobody can read it line by line. Load other weights, and the same code becomes a different model.</p>
 </aside>
 
-<p>The basic unit is a weighted sum: <var>y</var> = <var>w</var><sub>1</sub><var>x</var><sub>1</sub> + <var>w</var><sub>2</sub><var>x</var><sub>2</sub> + &#8230;, where the <var>x</var> values come from the input and the <var>w</var> values are parameters. Compute 4,096 such sums over the same 4,096 inputs and you have a matrix&#8211;vector product <var>y</var> = <var>W</var><var>x</var>, where <var>W</var> holds 4,096&#160;&#215;&#160;4,096 = 16,777,216 parameters. (<a href="04-neural-net-toolkit.html">Chapter 4</a> builds layers from this; <a href="02-numbers-and-hardware.html">Chapter 2</a> covers what a matrix multiply costs.) Llama&#160;3.1&#160;8B is 291 such tensors, matrices and vectors, holding 8,030,261,248 numbers in total.</p>
+<p>How does the recipe use the weights? Mostly in <strong>weighted sums</strong>. Multiply each input number by a weight, then add up the results. Say the inputs are 2 and 3, and the weights are 0.5 and −1. The output is 2 × 0.5 + 3 × (−1) = −2.</p>
+
+<p>A real model does this on a huge scale. Its weights are stored in lists and tables of numbers called <strong>tensors</strong>. A table with rows and columns is also called a <strong>matrix</strong>. Llama 3.1 8B has 291 tensors.</p>
 
 <figure>
 <svg viewBox="0 0 800 330" role="img" aria-label="Zooming out from one weight in a weighted sum, to a heat map of real values from a 4096 by 4096 weight matrix, to the whole model of 291 tensors and 16.06 GB.">
@@ -605,12 +667,18 @@
     <text x="690" y="284" fill="#5a6b8c" font-weight="700" font-size="17">= 16.06 GB</text>
   </g>
 </svg>
-<figcaption><span class="fig-label">Figure 1.4</span> — Three zoom levels of "parameters". The weights and the heat map are real values read from the Llama&#160;3.1&#160;8B file (the three weights on the left are the first entries of the top row of the heat map). Most weights are small: in this matrix the typical magnitude is about 0.02.</figcaption>
+<figcaption><span class="fig-label">Figure 1.4</span> — Parameters at three zoom levels: one weighted sum, one table, the whole model. The sign Σ means “add up”. The weights are real values from the Llama 3.1 8B file. The three on the left start the top row of the table. Most weights are small: the typical size in this table is about 0.02.</figcaption>
 </figure>
+
+<details class="deep-dive"><summary>Go deeper: from one sum to a matrix</summary>
+<p>Written as a formula, the weighted sum is <var>y</var> = <var>w</var><sub>1</sub><var>x</var><sub>1</sub> + <var>w</var><sub>2</sub><var>x</var><sub>2</sub> + …. The <var>x</var> values come from the input, and the <var>w</var> values are parameters.</p>
+<p>Now compute 4,096 such sums over the same 4,096 inputs. Each sum has its own row of weights. Together the rows form a matrix <var>W</var>, and all the sums at once are written <var>y</var> = <var>W</var><var>x</var>. This matrix holds 4,096 × 4,096 = 16,777,216 parameters.</p>
+<p><a href="04-neural-net-toolkit.html">Chapter 4</a> builds the layers of a model from this step. <a href="02-numbers-and-hardware.html">Chapter 2</a> covers what a matrix multiply costs.</p>
+</details>
 
 <h3>A model on disk</h3>
 
-<p>Download Llama&#160;3.1&#160;8B from Hugging Face and this is what you get. The weights are almost all of it. Meta's reference implementation of the whole architecture (<code>model.py</code> in the <code>llama3</code> repository) is 302 lines of Python, 10,404 bytes. The weights are about 1.5 million times bigger.</p>
+<p>You can download Llama 3.1 8B from Hugging Face, a website for sharing models. Almost all of it is weights. Meta’s own code for the architecture is 302 lines of Python. The weights are about 1.5 million times bigger.</p>
 
 <figure>
 <svg viewBox="0 0 800 400" role="img" aria-label="Directory listing of the Llama 3.1 8B repository with file sizes, and a bar showing where the 8.03 billion parameters live: embedding 6.5 percent, attention 16.7 percent, MLP 70.2 percent, LM head 6.5 percent.">
@@ -656,20 +724,41 @@
     <text x="490" y="362" text-anchor="middle" fill="#687084">norms: 266,240 params (0.003%), too thin to see</text>
   </g>
 </svg>
-<figcaption><span class="fig-label">Figure 1.5</span> — The official <code>meta-llama/Llama-3.1-8B</code> repository (byte sizes from the Hugging Face file listing), and how the parameters split across the parts of the network. <a href="06-transformer.html">Chapter 6</a> derives every one of these counts and explains why the MLPs hold most of them.</figcaption>
+<figcaption><span class="fig-label">Figure 1.5</span> — The files of the official <code>meta-llama/Llama-3.1-8B</code> repository on Hugging Face, and the parts of the model that hold the parameters. The next section introduces these parts. <a href="06-transformer.html">Chapter 6</a> explains why the MLPs hold most of them.</figcaption>
 </figure>
 
-<p>The <code>.safetensors</code> files are simple containers: a small JSON header lists each tensor's name, number type, shape and byte range, and the raw numbers follow, packed back to back. Llama&#160;3.1&#160;8B has 291 named tensors, for example <code>model.embed_tokens.weight</code> with shape [128256,&#160;4096] and <code>model.layers.0.self_attn.q_proj.weight</code> with shape [4096,&#160;4096]. Each of the 32 blocks has the same nine tensors, filled with its own values. You do not need to know what <code>q_proj</code> or <code>gate_proj</code> do yet (<a href="05-attention.html">Chapter 5</a> and <a href="06-transformer.html">Chapter 6</a>). Notice two numbers that appear in almost every shape: 4,096, the width of the vector that represents each token (<var>d</var>), and 128,256, the vocabulary size (<var>V</var>). <a href="06-transformer.html">Chapter 6</a> lists every tensor, adds them up to 8,030,261,248, and takes the file format apart byte by byte.</p>
+<p>The size is simple to compute:</p>
 
-<aside class="callout key"><div class="callout-title">Key takeaway</div>
-<p>A model is a small amount of code plus a huge array of learned numbers. Its size is <em>parameters &#215; bytes per parameter</em>: 8.03&#160;B &#215; 2&#160;B &#8776; 16.06&#160;GB (14.96&#160;GiB) for Llama&#160;3.1&#160;8B in BF16. Fitting in GPU memory, how fast tokens come out, and what a request costs all start from this one number (<a href="11-inference.html">Chapter 11</a>; <a href="13-quantization.html">Chapter 13</a> shrinks it).</p>
-</aside>
+<div class="formula">
+  size = number of parameters × bytes per parameter
+  <span class="where">For Llama 3.1 8B: 8.03 billion × 2 bytes ≈ 16.06 GB.</span>
+</div>
+
+<p>Each weight takes 2 bytes in the BF16 number format (<a href="02-numbers-and-hardware.html">Chapter 2</a>). Three questions start from this size. Does the model fit in a GPU’s memory? How fast do tokens come out? What does a request cost? <a href="11-inference.html">Chapter 11</a> starts from there. <a href="13-quantization.html">Chapter 13</a> shows how to make it smaller.</p>
+
+<details class="deep-dive"><summary>Go deeper: inside a .safetensors file</summary>
+<p>The weights are stored in <code>.safetensors</code> files. The format is simple. First comes a small JSON header. It lists the name, number type, shape and byte range of each tensor. After it come the raw numbers, packed back to back.</p>
+<p>Two of the 291 tensors, as examples:</p>
+<ul>
+<li><code>model.embed_tokens.weight</code>, with shape [128256, 4096]</li>
+<li><code>model.layers.0.self_attn.q_proj.weight</code>, with shape [4096, 4096]</li>
+</ul>
+<p>The model has 32 blocks, which are repeated units with the same structure. Each block has the same nine tensors, filled with its own values. You do not need to know yet what names like <code>q_proj</code> or <code>gate_proj</code> mean. <a href="05-attention.html">Chapter 5</a> and <a href="06-transformer.html">Chapter 6</a> explain them.</p>
+<p>Two numbers appear in almost every shape:</p>
+<ul>
+<li>4,096 is the model width, <var>d</var>. Inside the model, each token is a list of this many numbers.</li>
+<li>128,256 is the vocabulary size, <var>V</var>.</li>
+</ul>
+<p><a href="06-transformer.html">Chapter 6</a> lists every tensor and adds them up to 8,030,261,248 parameters. It also takes the file format apart byte by byte.</p>
+<p>Two exact figures for the comparison above. Meta’s code is <code>model.py</code> in the <code>llama3</code> repository, 10,404 bytes long. And 16.06 GB is the same as 14.96 GiB, a slightly larger unit that many tools use.</p>
+</details>
+
 </section>
 
 <section>
-<h2>The map: from text to text</h2>
+<h2 id="the-map-from-text-to-text">The map: from text to text</h2>
 
-<p>Now open the box. Figure&#160;1.6 is the whole pipeline for one step of generation, drawn for Llama&#160;3.1&#160;8B and our running sentence. Every box is a link to the chapter that explains it. Come back to this map whenever you lose your place in the blog.</p>
+<p>Figure 1.6 shows everything that happens in one step of the loop. You do not need to understand it all today. Come back to this map whenever you feel lost.</p>
 
 <figure class="wide map">
 <svg viewBox="0 0 1000 735" role="img" aria-label="Pipeline map. Text goes through the tokenizer to token IDs, then the embedding lookup, then 32 transformer blocks each made of RMSNorm, attention with a KV cache, and an MLP or mixture of experts, added into the residual stream. Then final RMSNorm, LM head, logits and softmax, the sampler, and detokenization. The new token is appended and the loop repeats. Each box links to its chapter.">
@@ -894,31 +983,59 @@
   <a href="15-serving.html"><title>Chapter 15</title><rect class="bx" x="506" y="708" width="136" height="26" rx="13" fill="#f3f1ec" stroke="#ddd8ce"/><text class="ttl" x="574" y="726" text-anchor="middle" font-size="15" fill="#1d2433">15 &#183; serving</text></a>
   <a href="16-life-of-a-request.html"><title>Chapter 16</title><rect class="bx" x="650" y="708" width="176" height="26" rx="13" fill="#f3f1ec" stroke="#ddd8ce"/><text class="ttl" x="738" y="726" text-anchor="middle" font-size="15" fill="#1d2433">16 &#183; a full request</text></a>
 </svg>
-<figcaption><span class="fig-label">Figure 1.6</span> — The pipeline map of the whole blog, for one generation step of Llama&#160;3.1&#160;8B. <b>Click any box</b> to jump to its chapter. Gold = tokens, purple = the per-token vectors (the residual stream), slate squares = parts that contain learned weights. The moving dot is one trip around the loop: a token becomes a vector, flows through all 32 blocks, becomes probabilities, then a new token that is appended to the input.</figcaption>
+<figcaption><span class="fig-label">Figure 1.6</span> — The map of the whole book. <b>Click any box</b> to jump to its chapter. Gold marks tokens, purple marks the list of numbers for each token (the residual stream), and slate squares mark parts with learned weights. The moving dot makes one trip around the loop.</figcaption>
 </figure>
 
-<p>Reading the map from the top left:</p>
+<p>Read the map from the top left:</p>
 <ol>
-  <li><strong>Tokenize.</strong> Text becomes 5 integer IDs (<a href="03-tokens.html">Ch. 3</a>).</li>
-  <li><strong>Embed.</strong> Each ID selects one row of a 128,256&#160;&#215;&#160;4,096 table, giving a 5&#160;&#215;&#160;4,096 matrix: one vector of <var>d</var> = 4,096 numbers per token (<a href="03-tokens.html">Ch. 3</a>, <a href="04-neural-net-toolkit.html">Ch. 4</a> for what such vectors mean).</li>
-  <li><strong>Transform, 32 times.</strong> Each block reads the vectors and <em>adds</em> an update to them. In <em>attention</em>, each token pulls information from earlier tokens (<a href="05-attention.html">Ch. 5</a>). In the <em>MLP</em>, each token's vector is processed on its own (<a href="06-transformer.html">Ch. 6</a>). Mixture-of-experts models replace the MLP with many expert MLPs and use only a few per token (<a href="07-mixture-of-experts.html">Ch. 7</a>). The shape stays 5&#160;&#215;&#160;4,096 the whole way.</li>
-  <li><strong>Project to the vocabulary.</strong> The last token's vector is normalized and multiplied by a 4,096&#160;&#215;&#160;128,256 matrix, the <em>LM head</em>, giving 128,256 scores called logits (<a href="06-transformer.html">Ch. 6</a>). Softmax turns them into probabilities (<a href="04-neural-net-toolkit.html">Ch. 4</a>).</li>
-  <li><strong>Choose and emit.</strong> The sampler picks ID 5634 (<a href="14-sampling.html">Ch. 14</a>), which is decoded to <span class="tok">&#9251;mat</span> and streamed to you (<a href="03-tokens.html">Ch. 3</a>). Then the ID is appended and the loop runs again.</li>
+  <li><strong>Tokenize.</strong> The text becomes 5 token IDs (<a href="03-tokens.html">Chapter 3</a>).</li>
+  <li><strong>Embed.</strong> Each ID is swapped for a list of 4,096 numbers, called a <strong>vector</strong> (<a href="03-tokens.html">Chapter 3</a>). <a href="04-neural-net-toolkit.html">Chapter 4</a> explains what such vectors mean.</li>
+  <li><strong>Transform, 32 times.</strong> The vectors go through 32 <strong>blocks</strong>. Each block has two main parts, and both <em>add</em> an update to the vectors:
+    <ul>
+      <li>In <strong>attention</strong>, each token collects information from earlier tokens (<a href="05-attention.html">Chapter 5</a>).</li>
+      <li>In the <strong>MLP</strong>, a small neural network works on each token on its own (<a href="06-transformer.html">Chapter 6</a>).</li>
+    </ul>
+  </li>
+  <li><strong>Score.</strong> A big matrix called the <em>LM head</em> turns the last token’s vector into 128,256 scores, one per vocabulary entry. These scores are called <strong>logits</strong> (<a href="06-transformer.html">Chapter 6</a>). A function called <strong>softmax</strong> turns them into probabilities (<a href="04-neural-net-toolkit.html">Chapter 4</a>).</li>
+  <li><strong>Choose.</strong> The sampler picks one token, here ID 5634 (<a href="14-sampling.html">Chapter 14</a>). It is turned back into the text <span class="tok">␣mat</span> and sent to you (<a href="03-tokens.html">Chapter 3</a>). The ID is added to the input, and the loop runs again.</li>
 </ol>
 
-<aside class="callout deep"><div class="callout-title">Low-level view</div>
-<p>The first pass processes all 5 prompt tokens at once, as a 5-row matrix pushed through every weight matrix. This is <em>prefill</em>. Each later step pushes only the one new token through, which is <em>decode</em> (<a href="11-inference.html">Ch. 11</a>). Decode can skip the old tokens because attention's per-token intermediate results (keys and values) are saved in the <em>KV cache</em>: 128&#160;KiB per token for this model (<a href="12-kv-cache.html">Ch. 12</a>). The same weights are applied at every position. Word order enters mainly inside attention, which rotates query and key vectors by angles that depend on position, a scheme called RoPE (<a href="05-attention.html">Ch. 5</a>).</p>
-</aside>
+<details class="deep-dive"><summary>Go deeper: the table shapes, and models with experts</summary>
+<ul>
+<li><strong>Embedding table:</strong> 128,256 × 4,096. Each ID selects one row. Five tokens give a 5 × 4,096 matrix, with one vector of <var>d</var> = 4,096 numbers per token.</li>
+<li><strong>Blocks:</strong> the shape stays 5 × 4,096 the whole way.</li>
+<li><strong>LM head:</strong> 4,096 × 128,256. The last token’s vector is normalized first, which means it is rescaled to a standard size. Then it is multiplied by this matrix.</li>
+</ul>
+<p>Some models replace the MLP with many “expert” MLPs and use only a few of them for each token. This is called <em>mixture of experts</em> (<a href="07-mixture-of-experts.html">Chapter 7</a>).</p>
+</details>
+
+<details class="deep-dive"><summary>Go deeper: the first pass is different from the later ones</summary>
+<p>The first pass handles all 5 prompt tokens at once, as a matrix with 5 rows. This is called <em>prefill</em>. Each later step pushes only the one new token through the model. This is called <em>decode</em> (<a href="11-inference.html">Chapter 11</a>).</p>
+<p>How can decode skip the old tokens? Attention computes some intermediate results for every token, called keys and values. They are saved in the <em>KV cache</em>, so they do not have to be computed again. For this model the cache takes 128 KiB per token (<a href="12-kv-cache.html">Chapter 12</a>).</p>
+<p>The same weights are used at every position in the text. So how does the model know the word order? Mainly through attention. It rotates its query and key vectors by an angle that depends on the position. This method is called RoPE (<a href="05-attention.html">Chapter 5</a>).</p>
+</details>
 </section>
 
 <section>
-<h2>Training vs inference, from 10,000 feet</h2>
+<h2 id="training-vs-inference-from-10-000-feet">Training vs inference, from 10,000 feet</h2>
 
-<p>Where do 8 billion good numbers come from? From <strong>training</strong>. Using them to answer a prompt is <strong>inference</strong>. These are two very different workloads. Mixing them up is the most common source of wrong intuitions about LLMs, so here is the difference before any details.</p>
+<p>Where do 8 billion good numbers come from? From <strong>training</strong>. Using the finished numbers to answer a prompt is called <strong>inference</strong>. These are two very different jobs. Mixing them up is the most common source of wrong ideas about LLMs.</p>
 
-<p><strong>Training</strong> starts from random weights, so the model first outputs noise. You show it real text. At every position you ask for the probability of the token that actually came next, and you measure how wrong it was with one number, the <em>loss</em> (<a href="04-neural-net-toolkit.html">Ch. 4</a> defines it; <a href="p1-machine-learning.html#p1-four-ingredients">Primer&#160;1</a> shows where it sits among the four ingredients of learning). Then, for each of the 8 billion weights, you compute which direction would have made the loss slightly smaller. This is the <em>gradient</em>, found by an algorithm called backpropagation (<a href="08-pretraining.html">Ch. 8</a>). You move every weight a tiny step in that direction and repeat, for trillions of tokens. Nobody teaches the model grammar or facts. The weights drift toward whatever values predict text well.</p>
+<h3>Training: find the weights</h3>
 
-<p><strong>Inference</strong> is what happens when you send a prompt. The function runs with the weights frozen. Nothing is learned and the weights are only read. Talking to a model does not change it.</p>
+<p>Training starts with random weights, so at first the model outputs nonsense. Then the same four steps repeat, for trillions of tokens:</p>
+<ol>
+  <li><strong>Predict.</strong> Show the model real text. At every position, ask for the probability of the token that really came next.</li>
+  <li><strong>Measure.</strong> Compute one number that says how wrong the model was, the <strong>loss</strong> (<a href="04-neural-net-toolkit.html">Chapter 4</a>).</li>
+  <li><strong>Find the direction.</strong> For each of the 8 billion weights, work out which way to move it so that the loss gets slightly smaller. These directions are called the <strong>gradient</strong> (<a href="08-pretraining.html">Chapter 8</a>).</li>
+  <li><strong>Adjust.</strong> Move every weight a tiny step in its direction.</li>
+</ol>
+
+<p>Nobody teaches the model grammar or facts. The weights slowly move toward values that predict text well. <a href="p1-machine-learning.html#p1-four-ingredients">Primer 1</a> explains this way of learning from the beginning.</p>
+
+<h3>Inference: use the weights</h3>
+
+<p>When you send a prompt, the weights are frozen and only read. Nothing is learned. <strong>Talking to a model does not change it.</strong></p>
 
 <figure>
 <svg viewBox="0 0 800 330" role="img" aria-label="Left: training. Text flows into the model, its prediction is compared with the actual next token, the loss shrinks over time and the weights keep changing. Right: inference. A prompt flows into the model with locked, read-only weights and a token comes out.">
@@ -984,35 +1101,49 @@
   <text x="424" y="284" font-size="15" fill="#1d2433">many users at once (batching)</text>
   <text x="424" y="308" font-size="15" fill="#687084">weights are <tspan font-weight="700">only read</tspan></text>
 </svg>
-<figcaption><span class="fig-label">Figure 1.7</span> — The two workloads. In training (left) every weight changes at every step as the loss falls. In inference (right) the weights are a read-only input. The guess <span class="tok">&#9251;hat</span> is illustrative.</figcaption>
+<figcaption><span class="fig-label">Figure 1.7</span> — Training (left) changes every weight at every step. Inference (right) only reads them. The wrong guess <span class="tok">␣hat</span> is made up.</figcaption>
 </figure>
 
-<aside class="callout intuition"><div class="callout-title">Analogy</div>
-<p>Training is compiling and inference is running the binary. You compile once, at great cost, and then run the result billions of times. Because the "binary" is read-only, it can be shared by many users at once, cached, memory-mapped and compressed.</p>
+<aside class="callout intuition"><div class="callout-title">Think of it like this</div>
+<p>Training is like compiling a program, and inference is like running it. You compile once, at great cost. Then you run the result billions of times, and many users can share one copy.</p>
 </aside>
 
 <div class="table-wrap">
 <table class="data">
-  <tr><th></th><th>Training (Llama&#160;3.1&#160;8B)</th><th>Inference</th></tr>
-  <tr><td>Goal</td><td>find the weights</td><td>use the weights</td></tr>
-  <tr><td>Weights</td><td>read and written every step</td><td>read-only</td></tr>
-  <tr><td>Data</td><td>~15 trillion tokens of text</td><td>your prompt plus the generated tokens</td></tr>
-  <tr><td>Compute</td><td>&#8776; 6&#183;<var>N</var>&#183;<var>D</var> &#8776; 7.2&#215;10<sup>23</sup> FLOPs</td><td>&#8776; 2&#183;<var>N</var> &#8776; 16 GFLOP per token</td></tr>
-  <tr><td>Time</td><td>1.46 million H100 GPU-hours (Meta's model card)</td><td>milliseconds per token</td></tr>
-  <tr><td>Memory</td><td>~16 bytes per parameter of training state (&#8776; 128 GB) plus activations, spread over many GPUs</td><td>~2 bytes per parameter (&#8776; 16 GB) plus the KV cache</td></tr>
+  <tr><th></th><th>Training (Llama 3.1 8B)</th><th>Inference</th></tr>
+  <tr><td>Weights</td><td>read and written every step</td><td>only read</td></tr>
+  <tr><td>Data</td><td>about 15 trillion tokens of text</td><td>your prompt plus the generated tokens</td></tr>
+  <tr><td>Time</td><td>1.46 million GPU-hours on H100 GPUs (Meta’s model card)</td><td>milliseconds per token</td></tr>
   <tr><td>Chapters</td><td><a href="08-pretraining.html">8</a>, <a href="09-post-training.html">9</a>, <a href="10-reasoning.html">10</a></td><td><a href="11-inference.html">11</a> to <a href="15-serving.html">15</a></td></tr>
 </table>
 </div>
 
-<aside class="callout math"><div class="callout-title">Worked numbers</div>
-<p><var>N</var> is the parameter count (8.03&#215;10<sup>9</sup>) and <var>D</var> the number of training tokens (~15&#215;10<sup>12</sup>). Training costs about 6 FLOPs per parameter per token: 2 for the forward pass and 4 for the backward pass (<a href="08-pretraining.html">Ch. 8</a>). So 6 &#215; 8.03&#215;10<sup>9</sup> &#215; 15&#215;10<sup>12</sup> &#8776; 7.2&#215;10<sup>23</sup> FLOPs. A 1,000-token answer costs about 2<var>N</var> &#215; 1,000 &#8776; 1.6&#215;10<sup>13</sup> FLOPs. The training run therefore equals roughly 45 billion such answers. At the H100's peak of 989 TFLOPS (BF16), 7.2&#215;10<sup>23</sup> FLOPs would take about 200,000 GPU-hours. Meta reports 1.46 million: real runs reach only a fraction of peak, and the reported figure covers the whole training process, not one ideal pass.</p>
-</aside>
+<p>The H100 is the NVIDIA GPU that this book uses as its example. A GPU-hour is one GPU working for one hour. So 1.46 million GPU-hours equal one GPU working for about 167 years.</p>
+
+<details class="deep-dive"><summary>Go deeper: the compute and memory of both jobs</summary>
+<p>Let <var>N</var> be the number of parameters (8.03×10<sup>9</sup>) and <var>D</var> the number of training tokens (about 15×10<sup>12</sup>).</p>
+<div class="table-wrap">
+<table class="data">
+  <tr><th></th><th>Training (Llama 3.1 8B)</th><th>Inference</th></tr>
+  <tr><td>Compute</td><td>≈ 6·<var>N</var>·<var>D</var> ≈ 7.2×10<sup>23</sup> FLOPs</td><td>≈ 2·<var>N</var> ≈ 16 GFLOP per token</td></tr>
+  <tr><td>Memory</td><td>~16 bytes per parameter (≈ 128 GB), plus the results saved for each layer (activations), spread over many GPUs</td><td>~2 bytes per parameter (≈ 16 GB), plus the KV cache</td></tr>
+</table>
+</div>
+<p>Where the training number comes from:</p>
+<ul>
+<li>Training costs about 6 FLOPs per parameter per token. Computing the prediction (the forward pass) takes 2. Computing the gradient (the backward pass) takes 4. <a href="08-pretraining.html">Chapter 8</a> explains why. The method for the backward pass is called backpropagation.</li>
+<li>So the total is 6 × 8.03×10<sup>9</sup> × 15×10<sup>12</sup> ≈ 7.2×10<sup>23</sup> FLOPs.</li>
+</ul>
+<p>Compare that with inference. An answer of 1,000 tokens costs about 2<var>N</var> × 1,000 ≈ 1.6×10<sup>13</sup> FLOPs. The training run equals roughly 45 billion such answers. Every token gets the same budget of about 2<var>N</var> FLOPs, through a fixed number of layers.</p>
+<p>How long should training take? The peak speed of an H100 is 989 TFLOPS (in BF16). At that speed, 7.2×10<sup>23</sup> FLOPs would take about 200,000 GPU-hours. Meta reports 1.46 million. There are two reasons for the gap. Real runs reach only a fraction of the peak speed. And the reported number covers the whole training process, not one ideal pass.</p>
+<p>Read-only weights help inference in other ways too. They can be cached, compressed, and memory-mapped, which means that the system loads parts of the file only when they are needed.</p>
+</details>
 </section>
 
 <section>
-<h2>The life of a model</h2>
+<h2 id="the-life-of-a-model">The life of a model</h2>
 
-<p>"Training" is really several stages, each with its own data, goal and cost, followed by the steps that turn weights into a product. The model that answers you in a chat app has usually passed through all five of the stages below. Not every model goes through every stage: many open-weight releases publish both the base model and the assistant, and non-reasoning models skip stage 3.</p>
+<p>Training is really several stages, each with its own data, goal and cost. After that, more steps turn the weights into a product. The model in a chat app has usually gone through all five stages below.</p>
 
 <figure class="stepper fig-life" data-steps="5" data-interval="4200">
 <svg viewBox="0 0 900 326" role="img" aria-label="Model lifecycle in five stages: pretraining, post-training, reasoning reinforcement learning, quantization and packaging, serving. Each step shows what goes in, what happens and what comes out.">
@@ -1095,24 +1226,32 @@
   </g>
 </svg>
 <div class="step-captions">
-  <p data-step-only="1"><b>Stage 1, pretraining.</b> The expensive part. Asked a question, a base model may simply continue with more questions.</p>
-  <p data-step-only="2"><b>Stage 2, post-training.</b> Also training, with the same machinery, but on far smaller and more curated data.</p>
-  <p data-step-only="3"><b>Stage 3, reasoning RL.</b> Optional. It teaches the model to spend tokens thinking before it answers.</p>
-  <p data-step-only="4"><b>Stage 4, quantization.</b> The weights are frozen from here on. Fewer bytes per weight means fewer bytes read per token, so faster decode.</p>
-  <p data-step-only="5"><b>Stage 5, serving.</b> Engineering here decides latency, throughput and the price per token.</p>
+  <p data-step-only="1"><b>Stage 1, pretraining.</b> The expensive part. The model learns to continue text, and the result is called a <em>base model</em>. Ask it a question, and it may simply continue with more questions.</p>
+  <p data-step-only="2"><b>Stage 2, post-training.</b> This is also training, with the same machinery, but on far less data that is chosen more carefully. The result is an assistant.</p>
+  <p data-step-only="3"><b>Stage 3, reasoning RL.</b> Optional. The model learns to spend tokens on thinking before it answers. RL means reinforcement learning, which is learning from rewards.</p>
+  <p data-step-only="4"><b>Stage 4, quantization.</b> The weights are frozen from here on. Each weight is stored in fewer bytes. There is less to read, so tokens come out faster.</p>
+  <p data-step-only="5"><b>Stage 5, serving.</b> Many users share the model. Engineering decides how long they wait, how many can be served, and the price per token.</p>
 </div>
-<figcaption><span class="fig-label">Figure 1.8</span> — The model lifecycle. Stages 1 to 3 change the weights; stages 4 and 5 only use them. Click a stage box to open its chapter. The quantized size is approximate: real files keep some tensors at higher precision.</figcaption>
+<figcaption><span class="fig-label">Figure 1.8</span> — The life of a model. Stages 1 to 3 change the weights, and stages 4 and 5 only use them. Click a stage box to open its chapter. The quantized size is approximate, because real files keep some tensors at higher precision.</figcaption>
 </figure>
+
+<p>Not every model goes through every stage. Models without reasoning skip stage 3. Many downloadable models come in two versions, base and assistant.</p>
 </section>
 
 <section>
-<h2>Why predicting the next token is so powerful</h2>
+<h2 id="why-predicting-the-next-token-is-so-powerful">Why predicting the next token is so powerful</h2>
 
-<p>"It just predicts the next word" is true, and it sounds like it should produce autocomplete, not a model that can explain code or solve math problems. Two ideas explain the gap. Neither needs hype.</p>
+<p>“It just predicts the next word” is true. So how can such a model explain code or solve math problems? Two ideas help.</p>
 
 <h3>Prediction is compression</h3>
 
-<p>A model that predicts well can compress well, and the reverse is also true. This is an old result from information theory. If the model gives the actual next token probability <var>p</var>, an arithmetic coder can store that token in about &#8722;log<sub>2</sub>&#160;<var>p</var> bits (refresher on logarithms and entropy: <a href="p4-probability-and-information.html#p4-entropy">Primer&#160;4</a>). A token predicted with 50% costs 1 bit. A token predicted with 1% costs 6.6 bits. Training with the standard loss (<a href="04-neural-net-toolkit.html">Ch. 4</a>, <a href="08-pretraining.html">Ch. 8</a>) minimizes exactly this number, averaged over trillions of tokens. In other words, pretraining is a search for the shortest description of its training text.</p>
+<p>If you can guess what comes next, you hardly need to write it down. So a model that predicts well can also compress well, and the reverse is true too. We measure this in bits:</p>
+<ul>
+  <li>The model gave the real next token 50%. Storing that token costs 1 bit.</li>
+  <li>The model gave it only 1%. Now it costs 6.6 bits.</li>
+</ul>
+
+<p>Good guesses are cheap, and surprises are expensive.</p>
 
 <figure>
 <svg viewBox="0 0 800 330" role="img" aria-label="Bits per token for The cat sat on the mat under Llama 3.1 8B: The 5.3, cat 13.7, sat 8.7, on 0.5, the 0.2, mat 0.4, period 3.1. Total 31.9 bits versus 184 bits of UTF-8.">
@@ -1140,14 +1279,30 @@
   <text x="698" y="202" text-anchor="middle" font-size="24" font-weight="800" fill="#1d2433">184 bits</text>
   <text x="698" y="238" text-anchor="middle" font-size="15" fill="#1d2433">&#8776; 17% of the size</text>
 </svg>
-<figcaption><span class="fig-label">Figure 1.9</span> — The cost of each token of "The cat sat on the mat." under Llama&#160;3.1&#160;8B, with real probabilities. <span class="tok">&#9251;cat</span> is a surprise (13.7 bits), but once the model sees "The cat sat", the rest of the famous sentence costs only about 4 bits. The comparison ignores the cost of storing the model itself.</figcaption>
+<figcaption><span class="fig-label">Figure 1.9</span> — The cost of each token of “The cat sat on the mat.” with real probabilities from Llama 3.1 8B. <span class="tok">␣cat</span> is a surprise (13.7 bits). After “The cat sat”, the rest of this famous sentence costs only about 4 bits. The size of the model itself is not counted. The “Go deeper” box below explains the formula in the figure.</figcaption>
 </figure>
 
-<p>Delétang et al. (2023) measured this directly. Used as a compressor, Chinchilla&#160;70B, trained mostly on text, compressed ImageNet image patches to 43.4% of their size and LibriSpeech audio to 16.4%, beating PNG (58.5%) and FLAC (30.3%), again not counting the model's own size. Here is the point. The cheapest way to compress the internet is to capture what generates it: grammar, facts, arithmetic, the meaning of code, what people in a story want. A model that has not captured these pays bits for every token that depends on them.</p>
+<p>Training pushes exactly this average cost down. So pretraining is a search for the shortest description of its training text.</p>
 
-<h3>Prediction forces a model of the world</h3>
+<p>The best way to compress the internet is to capture what produces the text: grammar, facts, arithmetic, the meaning of code, what people in a story want. A model that has not captured these pays extra bits for every token that depends on them.</p>
 
-<p>To predict the next token of many texts, a model has to represent whatever those texts are about. The cleanest evidence comes from a toy experiment. Li et al. (2023) trained a GPT-style model only on lists of moves from the board game Othello. It never saw a board. Yet probes found an internal representation of the board state, and editing that representation changed the model's predicted moves as if the board had changed. Figure 1.10 shows the same pressure on the real model: each prompt can only be completed well by something beyond word statistics.</p>
+<details class="deep-dive"><summary>Go deeper: the formula, and a text model that compresses images</summary>
+<p>If the model gives the real next token the probability <var>p</var>, that token can be stored in about −log<sub>2</sub> <var>p</var> bits. The method that does this is called an <em>arithmetic coder</em>. The link between prediction and compression is an old result from information theory. <a href="p4-probability-and-information.html#p4-entropy">Primer 4</a> explains the logarithm and the idea of entropy.</p>
+<p>The usual training loss measures this same cost, averaged over trillions of tokens (<a href="04-neural-net-toolkit.html">Chapter 4</a>, <a href="08-pretraining.html">Chapter 8</a>). It normally uses the natural logarithm, which only changes the unit.</p>
+<p>Delétang et al. (2023) tested this directly. They used Chinchilla 70B, a model trained mostly on text, as a compressor for other kinds of data. The table shows the compressed size, as a share of the original:</p>
+<div class="table-wrap">
+<table class="data">
+  <tr><th>Data</th><th class="num">Chinchilla 70B</th><th class="num">Standard format</th></tr>
+  <tr><td>ImageNet image patches</td><td class="num">43.4%</td><td class="num">58.5% (PNG)</td></tr>
+  <tr><td>LibriSpeech audio</td><td class="num">16.4%</td><td class="num">30.3% (FLAC)</td></tr>
+</table>
+</div>
+<p>Smaller is better, so the language model won both times. Again, the size of the model itself is not counted.</p>
+</details>
+
+<h3>Good predictions need knowledge of the world</h3>
+
+<p>To predict a text well, a model must capture something about its topic. To continue “23+19=”, it helps to add. To continue “The capital of Australia is”, you need a fact. Knowing which words often appear together is not enough.</p>
 
 <figure>
 <svg viewBox="0 0 900 380" role="img" aria-label="Six prompts and Llama 3.1 8B's top next-token guess with probability: The cat sat on the mat 75.5 percent; capital of Australia Canberra 57.2; 23+19= 42 at 34.4; glass shattered 57.0; water freezes at 0 degrees Celsius 66.5; shortest of Tom, Ann, Bob is Bob 23.6.">
@@ -1186,56 +1341,96 @@
   </g>
   <g stroke="#ddd8ce"><path d="M20 92 H880 M20 144 H880 M20 196 H880 M20 248 H880 M20 300 H880"/></g>
 </svg>
-<figcaption><span class="fig-label">Figure 1.10</span> — What next-token prediction demands. Real top-1 predictions of Llama&#160;3.1&#160;8B (base model, no chat formatting). Bar length is proportional to the probability. In every row the correct answer is the model's first choice, but often with modest confidence: for the logic puzzle, 76% of the probability goes elsewhere, much of it to formatting choices such as a newline (16%).</figcaption>
+<figcaption><span class="fig-label">Figure 1.10</span> — Real first choices of Llama 3.1 8B (base model, no chat format). Every first choice is correct, but the model is often not very sure. In the logic puzzle, 76% of the probability goes elsewhere, much of it to formatting such as a newline (16%).</figcaption>
 </figure>
 
-<aside class="callout warn"><div class="callout-title">Where the argument stops</div>
-<p>The training objective rewards <em>plausible</em> continuations of the training data, not <em>true</em> ones. A fluent wrong answer and a fluent right answer are produced by the same machinery; a "hallucination" is the model doing exactly what it was trained to do on a question its weights do not answer well. A base model imitates its data, including its errors. Post-training shapes behavior on top of this (<a href="09-post-training.html">Ch. 9</a>). And every token gets the same fixed budget of about 2<var>N</var> FLOPs through a fixed number of layers, which limits how much reasoning fits into one step. Letting the model write intermediate "thinking" tokens buys more computation per answer (<a href="10-reasoning.html">Ch. 10</a>).</p>
+<details class="deep-dive"><summary>Go deeper: a model that learned a board game from lists of moves</summary>
+<p>The clearest evidence for this idea comes from a small experiment. Li et al. (2023) trained a GPT-style model only on lists of moves from the board game Othello. It never saw a board.</p>
+<p>Still, the researchers found a representation of the board inside the model. They used probes, which are small tools that read information out of a model’s internal numbers. When they edited this inner board, the model’s predicted moves changed as if the real board had changed.</p>
+</details>
+
+<aside class="callout warn"><div class="callout-title">Where this argument stops</div>
+<p>Training rewards text that is <em>likely</em>, not text that is <em>true</em>.</p>
+<ul>
+<li><strong>Right and wrong answers come from the same process.</strong> A “hallucination” is a wrong answer that sounds right. The model does what it was trained to do, on a question its weights do not answer well.</li>
+<li><strong>A base model copies its data, including the errors.</strong> Post-training then shapes its behavior (<a href="09-post-training.html">Chapter 9</a>).</li>
+<li><strong>Every token gets the same amount of computation, easy or hard.</strong> This limits how much reasoning fits into one step. Writing “thinking” tokens first gives the model more computation (<a href="10-reasoning.html">Chapter 10</a>).</li>
+</ul>
 </aside>
 </section>
 
 <section>
-<h2>Vocabulary preview</h2>
+<h2 id="vocabulary-preview">Vocabulary preview</h2>
 
-<p>These are the terms the rest of the blog uses most. Each gets one line here and a full treatment in the linked chapter. You do not need to remember them now; come back when a word looks unfamiliar.</p>
+<p>These ten terms come up again and again. You do not need to learn them now. Come back when a word looks new.</p>
 
 <div class="table-wrap">
 <table class="data vocab">
   <tr><th>Term</th><th>In one line</th><th>Chapter</th></tr>
-  <tr><td>Token</td><td>A piece of text with an integer ID; the unit a model reads and writes.</td><td><a href="03-tokens.html">3</a></td></tr>
-  <tr><td>Tokenizer, BPE</td><td>Splits text into tokens using merge rules learned from data.</td><td><a href="03-tokens.html">3</a></td></tr>
-  <tr><td>Context window</td><td>The most tokens the model can take as input at once (131,072 for Llama&#160;3.1).</td><td><a href="05-attention.html">5</a>, <a href="12-kv-cache.html">12</a></td></tr>
-  <tr><td>Embedding</td><td>The vector of <var>d</var> numbers that represents a token inside the model.</td><td><a href="03-tokens.html">3</a>, <a href="04-neural-net-toolkit.html">4</a></td></tr>
-  <tr><td>Tensor</td><td>An array of numbers with any number of dimensions; its shape lists their sizes.</td><td><a href="02-numbers-and-hardware.html">2</a></td></tr>
-  <tr><td>Parameter, weight</td><td>One learned number. Llama&#160;3.1&#160;8B has 8,030,261,248 of them.</td><td><a href="06-transformer.html">6</a></td></tr>
-  <tr><td>BF16, FP8, FP4</td><td>Floating-point formats with 16, 8 and 4 bits per number.</td><td><a href="02-numbers-and-hardware.html">2</a></td></tr>
-  <tr><td>FLOP</td><td>One floating-point operation (an add or a multiply).</td><td><a href="02-numbers-and-hardware.html">2</a></td></tr>
-  <tr><td>Block, layer</td><td>The repeated unit of attention + MLP. Llama&#160;3.1&#160;8B stacks 32.</td><td><a href="06-transformer.html">6</a></td></tr>
-  <tr><td>Attention</td><td>The operation that lets each token read information from earlier tokens.</td><td><a href="05-attention.html">5</a></td></tr>
-  <tr><td>MLP, FFN</td><td>The small network applied to each token separately inside every block.</td><td><a href="04-neural-net-toolkit.html">4</a>, <a href="06-transformer.html">6</a></td></tr>
-  <tr><td>Residual stream</td><td>The per-token vector that every block reads and adds its update to.</td><td><a href="06-transformer.html">6</a></td></tr>
-  <tr><td>Mixture of experts</td><td>Many expert MLPs per block, of which only a few run for each token.</td><td><a href="07-mixture-of-experts.html">7</a></td></tr>
-  <tr><td>Logits, softmax</td><td>Raw scores for every vocabulary token, and the function that turns them into probabilities.</td><td><a href="04-neural-net-toolkit.html">4</a></td></tr>
-  <tr><td>Loss</td><td>How wrong a prediction was: &#8722;log of the probability given to the correct token.</td><td><a href="04-neural-net-toolkit.html">4</a>, <a href="08-pretraining.html">8</a></td></tr>
-  <tr><td>Pretraining</td><td>Learning to predict text, on trillions of tokens.</td><td><a href="08-pretraining.html">8</a></td></tr>
-  <tr><td>SFT, RLHF, DPO</td><td>Post-training methods that turn a base model into an assistant.</td><td><a href="09-post-training.html">9</a></td></tr>
-  <tr><td>Reasoning model</td><td>A model trained to write "thinking" tokens before its answer.</td><td><a href="10-reasoning.html">10</a></td></tr>
-  <tr><td>Prefill, decode</td><td>Processing the prompt in one parallel pass, then generating one token per step.</td><td><a href="11-inference.html">11</a></td></tr>
-  <tr><td>TTFT, tokens/s</td><td>Time to the first token, and generation speed after it.</td><td><a href="11-inference.html">11</a></td></tr>
-  <tr><td>VRAM</td><td>GPU memory. It must hold the weights and the KV cache.</td><td><a href="11-inference.html">11</a></td></tr>
-  <tr><td>KV cache</td><td>Saved attention keys and values of past tokens, so decode does not redo them.</td><td><a href="12-kv-cache.html">12</a></td></tr>
-  <tr><td>Quantization</td><td>Storing weights (or activations, or the KV cache) in fewer bits.</td><td><a href="13-quantization.html">13</a></td></tr>
-  <tr><td>Temperature, top-p</td><td>Knobs that reshape the next-token distribution before sampling.</td><td><a href="14-sampling.html">14</a></td></tr>
-  <tr><td>Batching</td><td>Running many requests together so each weight read serves many tokens.</td><td><a href="11-inference.html">11</a>, <a href="15-serving.html">15</a></td></tr>
-  <tr><td>Input, output tokens</td><td>Tokens you send versus tokens the model generates; priced differently.</td><td><a href="03-tokens.html">3</a>, <a href="15-serving.html">15</a></td></tr>
+  <tr><td>Token</td><td>A small piece of text with its own number (ID).</td><td><a href="03-tokens.html">3</a></td></tr>
+  <tr><td>Context window</td><td>The most tokens the model can take in at once.</td><td><a href="05-attention.html">5</a>, <a href="12-kv-cache.html">12</a></td></tr>
+  <tr><td>Parameter, weight</td><td>One learned number inside the model.</td><td><a href="06-transformer.html">6</a></td></tr>
+  <tr><td>Embedding</td><td>The list of numbers that stands for a token inside the model.</td><td><a href="03-tokens.html">3</a>, <a href="04-neural-net-toolkit.html">4</a></td></tr>
+  <tr><td>Attention</td><td>The step where tokens read from earlier tokens.</td><td><a href="05-attention.html">5</a></td></tr>
+  <tr><td>MLP, FFN</td><td>The step where each token is processed on its own.</td><td><a href="04-neural-net-toolkit.html">4</a>, <a href="06-transformer.html">6</a></td></tr>
+  <tr><td>Logits, softmax</td><td>Raw scores for every token, and the function that turns them into probabilities.</td><td><a href="04-neural-net-toolkit.html">4</a></td></tr>
+  <tr><td>Loss</td><td>One number that says how wrong a prediction was.</td><td><a href="04-neural-net-toolkit.html">4</a>, <a href="08-pretraining.html">8</a></td></tr>
+  <tr><td>KV cache</td><td>Saved results for old tokens, so they are not computed again.</td><td><a href="12-kv-cache.html">12</a></td></tr>
+  <tr><td>Quantization</td><td>Storing numbers in fewer bits to make the model smaller.</td><td><a href="13-quantization.html">13</a></td></tr>
 </table>
 </div>
+
+<details class="deep-dive"><summary>Reference table: more words from later chapters</summary>
+<div class="table-wrap">
+<table class="data vocab">
+  <tr><th>Term</th><th>In one line</th><th>Chapter</th></tr>
+  <tr><td>Tokenizer, BPE</td><td>The tool that splits text into tokens. BPE is a common method, with rules learned from data.</td><td><a href="03-tokens.html">3</a></td></tr>
+  <tr><td>BF16, FP8, FP4</td><td>Floating-point formats: ways to store a number in 16, 8 or 4 bits.</td><td><a href="02-numbers-and-hardware.html">2</a></td></tr>
+  <tr><td>Tensor</td><td>An array of numbers, such as a list or a table.</td><td><a href="02-numbers-and-hardware.html">2</a></td></tr>
+  <tr><td>FLOP</td><td>One add or one multiply on floating-point numbers (numbers with a decimal point).</td><td><a href="02-numbers-and-hardware.html">2</a></td></tr>
+  <tr><td>Block, layer</td><td>One repeated unit of the model: attention plus an MLP.</td><td><a href="06-transformer.html">6</a></td></tr>
+  <tr><td>Residual stream</td><td>The vector of each token, which every block reads and adds its update to.</td><td><a href="06-transformer.html">6</a></td></tr>
+  <tr><td>Mixture of experts</td><td>Many expert MLPs in a block, with only a few used for each token.</td><td><a href="07-mixture-of-experts.html">7</a></td></tr>
+  <tr><td>Pretraining</td><td>Learning to predict text, on trillions of tokens.</td><td><a href="08-pretraining.html">8</a></td></tr>
+  <tr><td>SFT, RLHF, DPO</td><td>Post-training methods that turn a base model into an assistant.</td><td><a href="09-post-training.html">9</a></td></tr>
+  <tr><td>Reasoning model</td><td>A model trained to write “thinking” tokens before its answer.</td><td><a href="10-reasoning.html">10</a></td></tr>
+  <tr><td>Prefill, decode</td><td>Reading the prompt in one go, then writing one token at a time.</td><td><a href="11-inference.html">11</a></td></tr>
+  <tr><td>TTFT, tokens/s</td><td>The time until the first token, and the speed after it.</td><td><a href="11-inference.html">11</a></td></tr>
+  <tr><td>VRAM</td><td>The GPU’s memory. It must hold the weights and the KV cache.</td><td><a href="11-inference.html">11</a></td></tr>
+  <tr><td>Temperature, top-p</td><td>Settings that change the probabilities before a token is chosen.</td><td><a href="14-sampling.html">14</a></td></tr>
+  <tr><td>Batching</td><td>Running many requests together, so each read of the weights helps many tokens.</td><td><a href="11-inference.html">11</a>, <a href="15-serving.html">15</a></td></tr>
+  <tr><td>Input, output tokens</td><td>Tokens you send, and tokens the model writes. They have different prices.</td><td><a href="03-tokens.html">3</a>, <a href="15-serving.html">15</a></td></tr>
+</table>
+</div>
+<p>Some exact values and definitions:</p>
+<ul>
+<li><strong>Context window:</strong> 131,072 tokens for Llama 3.1.</li>
+<li><strong>Parameters:</strong> 8,030,261,248 in Llama 3.1 8B, arranged in 32 blocks.</li>
+<li><strong>Tensor:</strong> an array with any number of dimensions. Its <em>shape</em> lists their sizes.</li>
+<li><strong>Loss:</strong> minus the logarithm of the probability that the model gave to the correct token.</li>
+<li><strong>KV cache:</strong> it stores the attention keys and values of past tokens.</li>
+<li><strong>Quantization:</strong> it can be used on weights, on activations (the results saved inside a layer) or on the KV cache.</li>
+</ul>
+</details>
 </section>
 
 <section>
-<h2>How to read this blog</h2>
+<h2 id="how-to-read-this-blog">How to read this blog</h2>
 
-<p>The chapters build on each other in order, and Figure&#160;1.11 shows the route. Part 0, the Primer, covers the prerequisites for readers new to machine learning: how a model learns from examples, the math it uses (vectors and matrices, derivatives, probability), NumPy, PyTorch and Hugging Face, and the language models that came before transformers. Part I gives you the tools: numbers and hardware, tokens, and basic neural-network pieces. Part II opens the model. Part III makes the weights. Part IV runs them fast and cheaply. Part V follows one real request end to end and collects every formula in a cheat sheet.</p>
+<p>The chapters all follow the same plan:</p>
+<ul>
+  <li><strong>A short main path.</strong> This is the normal text. Read it from top to bottom. It holds every idea you need for later chapters.</li>
+  <li><strong>“Go deeper” boxes.</strong> Closed boxes with the math, the bytes and the hardware details. All of them are optional.</li>
+  <li><strong>Interactive figures.</strong> Some have Play, Prev and Next buttons. After you click such a figure, the arrow keys work too. Boxes marked “Try it” run live in your browser.</li>
+  <li><strong>“Check yourself”.</strong> A short quiz near the end. Answer in your own words, then open the box to compare. Chapter 16 has a longer “Self-test” instead.</li>
+  <li><strong>“Build it”.</strong> A small, fun programming task. It takes about an hour on a normal laptop, in a few tiny steps, and you can always open the solution. Most Parts of the book also end with one bigger project.</li>
+</ul>
+
+<p>On your first read, stay on the main path. The “Go deeper” boxes can wait. But do try the “Build it” tasks, because playing with an idea is the best way to remember it.</p>
+
+<h3>Where to start</h3>
+
+<p>The chapters build on each other in order. Part 0, the Primer, teaches the basics. Part I gives you the tools, and Part II opens the model. Part III makes the weights, and Part IV runs them fast and cheaply. Part V follows one real request from start to end.</p>
 
 <figure>
 <svg viewBox="0 0 900 470" role="img" aria-label="Route map of the blog: the six-chapter Primer, then five parts with their chapters, and the color legend used in all figures.">
@@ -1300,204 +1495,365 @@
   </g>
   </g>
 </svg>
-<figcaption><span class="fig-label">Figure 1.11</span> — Route map (click a chapter) and the color legend shared by all figures in the blog.</figcaption>
+<figcaption><span class="fig-label">Figure 1.11</span> — The route through the book. Click a chapter to open it. Below it are the colors that all figures share.</figcaption>
 </figure>
 
-<p>Where to start depends on what you already know:</p>
 <ul>
-  <li><strong>New to machine learning, or rusty on the math:</strong> <a href="p1-machine-learning.html">Primer&#160;1</a> &#8594; 2 &#8594; 3 &#8594; 4 &#8594; 5 &#8594; 6, then Parts I&#8211;V in order or one of the shortcuts below.</li>
-  <li><strong>Already comfortable with gradient descent, probability and PyTorch:</strong> carry on from here; links point into the Primer wherever a later chapter relies on it.</li>
+  <li><strong>New to machine learning, or unsure about the math?</strong> Read <a href="p1-machine-learning.html">Primer 1</a> → 2 → 3 → 4 → 5 → 6 first. Then read Parts I to V in order, or take a shortcut.</li>
+  <li><strong>Comfortable with gradient descent, probability and PyTorch?</strong> Continue from here. Later chapters link back to the Primer where they need it.</li>
 </ul>
 
-<p>Shortcuts, if you have a specific goal:</p>
+<p>Shortcuts, if you have one specific goal:</p>
 <ul>
-  <li><strong>Inference and serving:</strong> 1 &#8594; 2 &#8594; 3 &#8594; 6 &#8594; 11 &#8594; 12 &#8594; 13 &#8594; 14 &#8594; 15 &#8594; 16.</li>
-  <li><strong>Training and fine-tuning:</strong> 1 &#8594; 2 &#8594; 4 &#8594; 5 &#8594; 6 &#8594; 8 &#8594; 9 &#8594; 10.</li>
-  <li><strong>Just the model:</strong> 1 &#8594; 3 &#8594; 4 &#8594; 5 &#8594; 6 &#8594; 7.</li>
+  <li><strong>Running models (inference and serving):</strong> 1 → 2 → 3 → 6 → 11 → 12 → 13 → 14 → 15 → 16.</li>
+  <li><strong>Training and fine-tuning:</strong> 1 → 2 → 4 → 5 → 6 → 8 → 9 → 10.</li>
+  <li><strong>Only the model itself:</strong> 1 → 3 → 4 → 5 → 6 → 7.</li>
 </ul>
 
-<p>Conventions used throughout:</p>
-<ul>
-  <li><strong>Boxes.</strong> <span class="pill">Intuition</span> is an analogy. <span class="pill">Low-level view</span> is bytes, FLOPs and kernels. <span class="pill">Key takeaway</span> is the one thing to remember. <span class="pill">Misconception</span> corrects a common error. <span class="pill">The math</span> works a formula with numbers. Collapsible "deep dive" sections are optional.</li>
-  <li><strong>Animated figures</strong> have Play, Prev and Next buttons; click the figure and use the arrow keys. <strong>Widgets</strong> compute live in your browser.</li>
-  <li><strong>Running examples.</strong> The sentence "The cat sat on the" &#8594; <span class="tok">&#9251;mat</span>; the model Llama&#160;3.1&#160;8B; the GPU NVIDIA H100 (80&#160;GB, 3.35&#160;TB/s). Numbers that are not real measurements are labeled "illustrative".</li>
-  <li><strong>Units.</strong> GB = 10<sup>9</sup> bytes and GiB = 2<sup>30</sup> bytes; the blog says which one it means.</li>
-</ul>
+<p>Numbers that are not real measurements are marked “illustrative” or “made up”.</p>
 
+<details class="deep-dive"><summary>Reference table: symbols, units and box names</summary>
 <div class="table-wrap">
 <table class="data">
-  <tr><th>Symbol</th><th>Meaning</th><th class="num">Llama&#160;3.1&#160;8B</th></tr>
-  <tr><td><var>n</var>, <var>t</var></td><td>number of tokens in the context; position of a token</td><td class="num">&#8804; 131,072</td></tr>
+  <tr><th>Symbol</th><th>Meaning</th><th class="num">Llama 3.1 8B</th></tr>
+  <tr><td><var>n</var>, <var>t</var></td><td>number of tokens in the context; position of a token</td><td class="num">≤ 131,072</td></tr>
   <tr><td><var>V</var></td><td>vocabulary size</td><td class="num">128,256</td></tr>
-  <tr><td><var>d</var></td><td>model width: numbers per token vector (d_model)</td><td class="num">4,096</td></tr>
+  <tr><td><var>d</var></td><td>model width: how many numbers each token vector has (d_model)</td><td class="num">4,096</td></tr>
   <tr><td><var>L</var></td><td>number of blocks (layers)</td><td class="num">32</td></tr>
-  <tr><td><var>h</var>, <var>h</var><sub>kv</sub>, <var>d</var><sub>h</sub></td><td>query heads, key/value heads, numbers per head</td><td class="num">32, 8, 128</td></tr>
+  <tr><td><var>h</var>, <var>h</var><sub>kv</sub>, <var>d</var><sub>h</sub></td><td>query heads; key/value heads; numbers per head</td><td class="num">32, 8, 128</td></tr>
   <tr><td><var>d</var><sub>ff</sub></td><td>hidden size of the MLP</td><td class="num">14,336</td></tr>
-  <tr><td><var>N</var>, <var>D</var></td><td>parameter count; training tokens</td><td class="num">8.03&#215;10<sup>9</sup>; ~15&#215;10<sup>12</sup></td></tr>
+  <tr><td><var>N</var>, <var>D</var></td><td>number of parameters; number of training tokens</td><td class="num">8.03×10<sup>9</sup>; ~15×10<sup>12</sup></td></tr>
   <tr><td><var>B</var></td><td>batch size (sequences processed together)</td><td class="num">&#8212;</td></tr>
-  <tr><td><var>E</var>, <var>k</var></td><td>experts per MoE layer; experts used per token</td><td class="num">&#8212; (dense)</td></tr>
+  <tr><td><var>E</var>, <var>k</var></td><td>experts per mixture-of-experts layer; experts used per token</td><td class="num">&#8212; (not used)</td></tr>
 </table>
 </div>
+<p>The chapters share three running examples: the sentence “The cat sat on the” → <span class="tok">␣mat</span>, the model Llama 3.1 8B, and the GPU NVIDIA H100. The H100 has 80 GB of memory, which it can read at 3.35 TB/s.</p>
+<p>Two units look alike. 1 GB is 10<sup>9</sup> bytes, and 1 GiB is 2<sup>30</sup> bytes. The book always says which one it means.</p>
+<p>These names appear on many of the small colored boxes:</p>
+<ul>
+<li><strong>“In short”:</strong> the one thing to remember.</li>
+<li><strong>“Think of it like this”:</strong> a comparison with something you know.</li>
+<li><strong>“Common misconception”:</strong> corrects a common mistake.</li>
+<li><strong>“Worked numbers”:</strong> a formula worked out with numbers.</li>
+</ul>
+<p>More about two parts of the book. The Primer covers how a model learns from examples, the math (vectors and matrices, derivatives, probability), and the tools NumPy, PyTorch and Hugging Face. It ends with the language models that came before transformers, the design that this book is about. Part V also has a cheat sheet that collects every formula.</p>
+</details>
 
-<aside class="callout key"><div class="callout-title">The mental model to carry forward</div>
-<p>An LLM is a deterministic function from tokens to a next-token distribution, defined by a few hundred lines of code and billions of learned numbers. Text comes from calling it in a serial loop. Training searches for the numbers once; inference reads them for every token. Every later chapter refines one box of the map in Figure&#160;1.6.</p>
+<aside class="callout key"><div class="callout-title">The whole chapter in six lines</div>
+<ul>
+<li>An LLM is a deterministic function: tokens go in, and a probability for every possible next token comes out.</li>
+<li>It has no memory. A loop calls it for each token: predict, choose, add, repeat, stop.</li>
+<li>A model is a few hundred lines of code plus billions of learned numbers.</li>
+<li>Training finds those numbers once, at great cost. Inference only reads them, for every token.</li>
+<li>To predict text well, a model must capture what the text is about. But likely text is not always true.</li>
+<li>Every later chapter explains one part of the map in Figure 1.6.</li>
+</ul>
 </aside>
 </section>
 
-<section class="build">
-<h2><span class="build-tag">Build it</span>llmzip: read the weights, call <var>f</var> in a loop, compress text with it</h2>
-
-<div class="build-meta">
-  <span><b>Time</b>14&#8211;20 hours</span>
-  <span><b>Level</b>Intermediate</span>
-  <span><b>Stack</b>Python, PyTorch, Hugging Face transformers</span>
-  <span><b>Hardware</b>1 GPU, 24&#160;GB+ (any GPU for the 0.5B dev model)</span>
-  <span><b>Uses</b>Sections: One function: tokens in, probabilities out &#183; The generation loop &#183; Parameters: the numbers that were learned &#183; Training vs inference, from 10,000 feet &#183; Why predicting the next token is so powerful</span>
-</div>
-
-<p>This chapter makes three claims you can check with your own hands. A model is code plus a pile of learned numbers. The code computes one function <var>f</var> from tokens to 128,256 probabilities. Text comes from calling <var>f</var> in a loop. In this project you build each piece yourself around the real Llama&#160;3.1&#160;8B files. Then you put them to a use that tolerates no hand-waving: <code>llmzip</code>, a lossless compressor that stores each token of a text in about &#8722;log<sub>2</sub>&#160;<var>p</var> bits, exactly as <em>Prediction is compression</em> describes.</p>
-
-<p>The compressor is the strictest exam this chapter can get. Its decompressor is your generation loop with the sampler swapped for an arithmetic decoder: the compressed file is nothing but the record of which token was chosen at each step. It only works if the decoder sees the very same probabilities, bit for bit, that the encoder saw. So you will learn exactly how deterministic <var>f</var> is, and where floating-point rounding breaks that. And the output size is a direct measurement of how well 16&#160;GB of learned numbers predict text.</p>
-
-<p>You use Hugging Face <code>transformers</code> for the inside of <var>f</var>; writing the forward pass yourself is the <a href="06-transformer.html">Chapter&#160;6</a> project (if you build it later, swap it in: llmzip is a ruthless bit-exactness test). Everything around it, from the bytes on disk to the bits in the output file, is yours.</p>
-
-<h3>The deliverable</h3>
-<ul>
-  <li><code>st_reader.py</code> and <code>census.py</code>: a safetensors parser that never imports <code>safetensors</code>, and a census that rebuilds Figure&#160;1.5 from the raw bytes.</li>
-  <li><code>fn.py</code>: <code>load_model()</code>, which builds the architecture from <code>config.json</code> and fills it with your tensors, and <code>next_token_probs()</code>, which is <var>f</var>.</li>
-  <li><code>loop.py</code>: a hand-written <code>generate()</code> with greedy and seeded random choice, all three stop conditions, and a step-time benchmark.</li>
-  <li><code>bits.py</code>: a meter that prices every token of a text in bits, per token and per byte.</li>
-  <li><code>llmzip.py</code>: an arithmetic coder plus <code>compress</code> / <code>decompress</code> commands that restore files byte for byte.</li>
-  <li>A one-page report: your measurements next to the chapter's numbers, four plots, and the answer to "when does a 16&#160;GB compressor pay for itself?"</li>
-</ul>
-
-<h3>Setup</h3>
-<p>Accept the Llama&#160;3.1 license on its Hugging Face page, then fetch the weights (<a href="p5-tools.html#p5-hub">Primer&#160;5</a> covers <code>hf</code> login, gated access and the cache). Develop every milestone on <code>Qwen/Qwen2.5-0.5B</code> (ungated, about 1&#160;GB, seconds per experiment), and run the checks on Llama&#160;3.1&#160;8B: every reference number below is for that model. Its BF16 weights take 16.06&#160;GB of VRAM, so a 24&#160;GB card works if you keep contexts to a few thousand tokens. Budget about 35&#160;GB of disk for the base and Instruct models. The <code>safetensors</code> package is only there to check your reader against.</p>
-<pre><code>pip install torch transformers accelerate safetensors numpy matplotlib pytest
-hf auth login
-hf download meta-llama/Llama-3.1-8B \
-    --include <span class="s">"*.json"</span> --include <span class="s">"*.safetensors"</span> --local-dir models/Llama-3.1-8B
-hf download Qwen/Qwen2.5-0.5B --local-dir models/Qwen2.5-0.5B
-
-llmzip/
-  st_reader.py  census.py     <span class="c"># milestone 1</span>
-  fn.py                       <span class="c"># milestone 2: the function f</span>
-  loop.py                     <span class="c"># milestone 3: the generation loop</span>
-  bits.py                     <span class="c"># milestone 4: the bit meter</span>
-  llmzip.py                   <span class="c"># milestone 5: coder + CLI</span>
-  swap.py                     <span class="c"># milestone 6: random / base / instruct</span>
-  corpus/  tests/  report.md</code></pre>
-
-<h3>Milestones</h3>
-<ol class="milestones">
-  <li>
-    <div class="ms-title">Read the weights with your bare hands</div>
-    <p>Write a parser for the format in <em>A model on disk</em>: an 8-byte little-endian header length, a JSON header mapping each tensor name to its <code>dtype</code>, <code>shape</code> and <code>data_offsets</code>, then the raw numbers packed back to back. Follow <code>model.safetensors.index.json</code> to find which of the four shards holds each tensor. Map files with <code>mmap</code> and build tensors with <code>torch.frombuffer</code>, so opening 16&#160;GB costs nothing until you touch a tensor. Then write the census: group the 291 names into embedding, attention, MLP, norms and LM head by their name patterns, and print counts, bytes and percentages. Do not derive the counts from <code>config.json</code> with formulas; that is Chapter&#160;6's job. Here you count what is actually on disk.</p>
-    <pre><code><span class="c"># st_reader.py: json, mmap, struct, torch only. No `import safetensors`.</span>
-<span class="k">@dataclass</span>
-<span class="k">class</span> <span class="f">TensorInfo</span>:
-    name: str
-    dtype: str                 <span class="c"># "BF16", "F32", ...</span>
-    shape: tuple[int, ...]
-    path: Path
-    start: int                 <span class="c"># absolute byte range in the file</span>
-    end: int
-
-<span class="k">def</span> <span class="f">read_header</span>(path: Path) -&gt; dict[str, TensorInfo]: ...
-<span class="k">def</span> <span class="f">open_model</span>(model_dir: Path) -&gt; dict[str, TensorInfo]: ...   <span class="c"># one file or a sharded index</span>
-<span class="k">def</span> <span class="f">load_tensor</span>(info: TensorInfo) -&gt; torch.Tensor: ...         <span class="c"># mmap-backed, no full read</span></code></pre>
-    <p class="check">291 tensors, 8,030,261,248 parameters and 16,060,522,496 data bytes, equal to <code>total_size</code> in the index file. Each shard's size is exactly 8 + header + data, and the byte ranges tile the data section with no gaps (the format forbids holes). The split is 525,336,576 (embedding) / 1,342,177,280 (attention) / 5,637,144,576 (MLP) / 266,240 (norms) / 525,336,576 (LM head): 6.5 / 16.7 / 70.2 / 0.003 / 6.5%. Row 0 of <code>model.layers.0.self_attn.q_proj.weight</code> starts +0.0053, &#8722;0.0291, &#8722;0.0058, as in Figure&#160;1.4. Every tensor is <code>torch.equal</code> to what <code>safetensors.safe_open(...).get_tensor()</code> returns.</p>
-  </li>
-  <li>
-    <div class="ms-title">Wrap the numbers as the function <var>f</var></div>
-    <p>Build the architecture from <code>config.json</code> alone with <code>AutoModelForCausalLM.from_config</code>: this is the "few hundred lines of code". Fill it from your reader with <code>load_state_dict(strict=True)</code> (what a <code>state_dict</code> is: <a href="p5-tools.html#p5-modules">Primer&#160;5</a>). That one call is the chapter's Intuition box made literal: an interpreter, and a 16&#160;GB program loaded into it. Wrap the result as <code>next_token_probs</code>: token IDs in, 128,256 probabilities out, with the softmax taken in float32 over the last position's logits. Test the three properties from <em>One function: tokens in, probabilities out</em>: it is a distribution, it is deterministic, it is stateless. Then count its cost. Run a 128-token forward pass (logits for every position, the default) inside <code>torch.utils.flop_counter.FlopCounterMode</code>, with the model loaded using <code>attn_implementation="eager"</code> so every matmul is visible to the counter.</p>
-    <pre><code><span class="c"># fn.py</span>
-<span class="k">def</span> <span class="f">load_model</span>(model_dir: Path, device=<span class="s">"cuda"</span>) -&gt; torch.nn.Module:
-    <span class="s">"""Code from config.json, numbers from st_reader. No from_pretrained."""</span>
-
-<span class="k">@torch.inference_mode</span>()
-<span class="k">def</span> <span class="f">next_token_probs</span>(model, ids: list[int]) -&gt; torch.Tensor:
-    <span class="s">"""f(x_1..x_n): shape [V], float32, sums to 1."""</span></code></pre>
-    <p class="check">Zero missing and zero unexpected keys, and your model's logits are bit-identical to <code>from_pretrained</code>'s on the same input. <code>"The cat sat on the"</code> tokenizes to <code>[128000, 791, 8415, 7731, 389, 279]</code> and <var>f</var> reproduces Figure&#160;1.1: ID 5634 (<span class="tok">&#9251;mat</span>) at 75.5% &#177; 1 point, the next four near 0.7&#8211;0.9%, about 21% left in the tail. Two calls return bit-identical vectors. The FLOP counter lands within 1% of 128 &#215; 2 &#215; (<var>N</var> &#8722; 525,336,576) &#8776; 1.92&#160;TFLOP. That is 15.0&#160;GFLOP per token, not the chapter's 16, because the embedding is a table lookup with no multiplications; the small excess is attention's <var>n</var><sup>2</sup> term (<a href="05-attention.html">Chapter&#160;5</a>).</p>
-  </li>
-  <li>
-    <div class="ms-title">The generation loop, by hand</div>
-    <p>Implement the five steps of <em>The generation loop</em> around your <var>f</var>. No cache: every step calls <var>f</var> on the whole context, exactly like the chapter's six-line <code>generate</code>. Support two ways to choose: greedy (argmax), and a plain draw in proportion to the probabilities with an explicitly seeded <code>torch.Generator</code>. Leave temperature, top-<var>p</var> and the rest to <a href="14-sampling.html">Chapter&#160;14</a>. Support all three stop conditions: an end token (read the IDs from <code>generation_config.json</code>), <code>max_tokens</code>, and stop strings. Stream the text as it grows. Then benchmark: time one step at context lengths 8, 16, &#8230;, 4,096 and plot it. Compute your GPU's ceiling from <em>Low-level view: the loop is serial</em>: memory bandwidth &#247; 16.06&#160;GB, which is 4.8&#160;ms per token, or 209 tokens/s, on an H100.</p>
-    <pre><code><span class="k">def</span> <span class="f">generate</span>(model, ids: list[int], max_tokens: int, *, greedy: bool = <span class="k">True</span>,
-             rng: torch.Generator | <span class="k">None</span> = <span class="k">None</span>,
-             stop_ids: frozenset[int] = frozenset(),
-             stop_strings: tuple[str, ...] = ()) -&gt; Iterator[int]:
-    <span class="s">"""Predict, sample, append, repeat, stop."""</span></code></pre>
-    <p class="check">Teacher-force the path of Figure&#160;1.3 (<span class="tok">&#9251;mat</span> <span class="tok">.</span> <span class="tok">&#9251;The</span> <span class="tok">&#9251;dog</span> <span class="tok">&#9251;sat</span> <span class="tok">&#9251;on</span> <span class="tok">&#9251;the</span> <span class="tok">&#9251;log</span>) and print each chosen token's probability: 75.5, 12.0, 38.9, 37.4, 50.8, 93.7, 99.2, 30.3%, each within about 1 point. Greedy output for 64 tokens matches <code>model.generate(do_sample=False)</code> token for token on at least 9 of 10 prompts; at any divergence the top two probabilities are nearly tied (rounding, not a bug; say why in your report). 10,000 seeded draws from the step-1 distribution pick <span class="tok">&#9251;mat</span> 75.5% &#177; 1 point of the time. Your step time never beats the bandwidth ceiling. The curve is flat for short contexts, then climbs roughly linearly: that is the cost of recomputing the whole context every step, which the KV cache of <a href="12-kv-cache.html">Chapter&#160;12</a> removes.</p>
-  </li>
-  <li>
-    <div class="ms-title">A bit meter: what every token costs</div>
-    <p>One forward pass over a whole text gives the distribution at every position at once. This is how training scores text too (<em>Training vs inference, from 10,000 feet</em>). Use it to price each actual token at &#8722;log<sub>2</sub>&#160;<var>p</var>, and report bits per token and bits per byte of UTF-8. Bits per byte is the fair unit because it does not depend on the tokenizer. Build a corpus of 10&#8211;50&#160;KB files: fresh English prose written after December 2023, Llama&#160;3.1's knowledge cutoff (your own writing is ideal); a famous text the model has surely seen many times; some of your own source code; a non-English text; and 10,000 random hex digits from <code>secrets.token_hex</code>. Score long files in windows of at most 2,048 tokens, each starting with the begin-of-text token, and plot the average cost by position within the window.</p>
-    <pre><code><span class="k">def</span> <span class="f">token_bits</span>(model, ids: list[int]) -&gt; np.ndarray:
-    <span class="s">"""bits[t-1] = -log2 p(ids[t] | ids[:t]) for t = 1..n-1, from ONE forward pass."""</span></code></pre>
-    <p class="check"><code>"The cat sat on the mat."</code> costs 5.3, 13.7, 8.7, 0.5, 0.2, 0.4, 3.1 bits token by token, as in Figure&#160;1.9 (each within about 0.3), and 31.9 &#177; 1 bits in total against 184 bits of UTF-8. Random hex costs at least 4.0 bits per digit, its true entropy; anything lower means you are scoring the wrong token. The famous text is far cheaper than the fresh prose: that gap is memorization. Average cost falls with position in the window: context makes prediction cheaper. For a few prefixes, compare this meter with milestone 2's <var>f</var> called on the prefix alone. They agree to a few hundredths of a bit but are <em>not</em> bit-identical. Remember that for the next milestone.</p>
-  </li>
-  <li>
-    <div class="ms-title">llmzip: turn the loop into a compressor</div>
-    <p>An arithmetic coder turns a sequence of choices, each a sub-interval of a known distribution, into one binary fraction, spending about &#8722;log<sub>2</sub>&#160;<var>p</var> bits per choice. Write one with integer arithmetic (Python's unbounded ints make this pleasant) and test it alone first, on symbols from a fixed toy distribution. Then connect it to <var>f</var>. The encoder walks the text's tokens and encodes each one with <var>f</var>'s distribution at that step. The decoder is your milestone 3 loop with the sampler replaced by <code>Decoder.target</code>: ask <var>f</var> for the distribution, read which token the bits point at, append it, repeat, and stop after the token count stored in the header. Both sides must turn probabilities into integer counts in exactly the same way. Use fixed-size windows (512 tokens is a good start) so each step's context stays bounded, and define a small file format: magic bytes, model name, window size, token count, payload.</p>
-    <pre><code><span class="k">def</span> <span class="f">quantize</span>(probs: torch.Tensor, total_bits: int = <span class="n">30</span>) -&gt; torch.Tensor:
-    <span class="s">"""float32 [V] -&gt; int64 CDF [V+1]; every token gets &gt;= 1 count. Reproducible."""</span>
-
-<span class="k">class</span> <span class="f">Encoder</span>:
-    <span class="k">def</span> <span class="f">encode</span>(self, lo: int, hi: int, total: int) -&gt; <span class="k">None</span>: ...
-    <span class="k">def</span> <span class="f">finish</span>(self) -&gt; bytes: ...
-
-<span class="k">class</span> <span class="f">Decoder</span>:
-    <span class="k">def</span> <span class="f">__init__</span>(self, data: bytes): ...
-    <span class="k">def</span> <span class="f">target</span>(self, total: int) -&gt; int: ...         <span class="c"># the count the code points at</span>
-    <span class="k">def</span> <span class="f">consume</span>(self, lo: int, hi: int, total: int) -&gt; <span class="k">None</span>: ...</code></pre>
-    <p class="check">Alone, the coder packs 100,000 symbols drawn with probabilities (1/2, 1/4, 1/8, 1/8) into the sample's own &#8721;&#8722;log<sub>2</sub>&#160;<var>p</var> plus a few bytes: about 21,875 bytes, 1.75 bits per symbol. With <var>f</var>, every corpus file survives <code>compress</code> then <code>decompress</code> byte for byte (<code>cmp</code> is silent), and the payload is at most 1% plus a few bytes above the ideal &#8721;&#8722;log<sub>2</sub>&#160;<var>p</var> along the same path. The running sentence, 23 bytes, becomes about 4&#8211;5 bytes of payload. In your table against <code>zlib</code> (level 9), <code>bz2</code> (level 9) and <code>lzma</code> (preset 9 | <code>PRESET_EXTREME</code>), llmzip is at least 2&#215; smaller than the best of them on fresh prose, and far better still on the famous text. On random hex nothing beats 4 bits per digit (50%), and llmzip ties or loses to <code>lzma</code>: there is nothing to predict.</p>
-  </li>
-  <li>
-    <div class="ms-title">Same code, different numbers</div>
-    <p>The chapter claims that changing the weights turns the same code into a different model, and that training is what moves the numbers from noise to knowledge. Test both. First, skip loading: <code>from_config</code> alone gives you the architecture filled with random numbers. Generate from it and score your fresh prose. Second, download <code>meta-llama/Llama-3.1-8B-Instruct</code>, open it with your reader and diff its header against the base model's. Compute the relative change &#8214;<var>W</var><sub>instruct</sub> &#8722; <var>W</var><sub>base</sub>&#8214; / &#8214;<var>W</var><sub>base</sub>&#8214; for every tensor and plot it by layer for each tensor kind: this is how far post-training moved the numbers (<em>The life of a model</em>). Load the Instruct numbers into the same code, format one question with <code>tokenizer.apply_chat_template</code>, and run base and Instruct on the identical token sequence with your loop. Third, settle the caveat under Figure&#160;1.9: the comparison ignores the size of the model. Count the 16.06&#160;GB of weights as part of llmzip's output (Del&#233;tang et al. call this the adjusted compression rate) and compute how much fresh text you would need before llmzip beats <code>lzma</code> overall.</p>
-    <p class="check">The random model writes gibberish and costs about 17 bits per token or more: log<sub>2</sub>&#160;128,256 &#8776; 16.97, no better than a uniform guess. The trained base model costs a small fraction of that on the same text; the difference is what 1.46 million GPU-hours bought. The Instruct header has the same 291 names, shapes and dtypes as the base header: only the numbers differ. Instruct answers and stops at <code>&lt;|eot_id|&gt;</code> (128009); base behaves like a document completer. Your break-even size comes out far beyond any file you own: tens of gigabytes of text or more.</p>
-  </li>
-</ol>
-
-<h3>Done when</h3>
-<ul class="checklist">
-  <li><code>census.py</code> prints 291 tensors, 8,030,261,248 parameters, 16,060,522,496 bytes and the five-way split of Figure&#160;1.5 from raw bytes, and every tensor is bit-identical to the <code>safetensors</code> library's.</li>
-  <li>The model assembled from <code>config.json</code> plus your reader gives logits bit-identical to <code>from_pretrained</code>, and <var>f</var> reproduces Figures&#160;1.1 and 1.3 within 1 point.</li>
-  <li>Your loop matches <code>generate(do_sample=False)</code> on at least 9 of 10 prompts (divergences only at near-ties), its seeded draws match the probabilities, and its step-time plot sits above your GPU's bandwidth ceiling.</li>
-  <li>The bit meter reproduces Figure&#160;1.9 (31.9 &#177; 1 bits) and never prices random hex below 4 bits per digit.</li>
-  <li><code>llmzip</code> restores every corpus file byte for byte, stays within 1% (plus a few bytes) of the ideal code length, and beats the best classic compressor by at least 2&#215; on fresh prose.</li>
-  <li>Your report holds the census table, FLOPs per token, the step-time plot, the bits-by-position plot, the compression table, the random / base / Instruct comparison with the per-tensor change plot, and the break-even size.</li>
-</ul>
-
-<details class="deep-dive"><summary>Hints (open only when stuck)</summary>
-<ul>
-  <li><code>data_offsets</code> count from the start of the data section (byte 8 + header length), not from the start of the file. The JSON may be padded with trailing spaces. Skip the <code>__metadata__</code> key: it is not a tensor.</li>
-  <li>NumPy has no bfloat16, but <code>torch.frombuffer(buf, dtype=torch.bfloat16, count=..., offset=...)</code> reads BF16 directly (how BF16 is laid out is <a href="02-numbers-and-hardware.html">Chapter&#160;2</a>'s business). A read-only <code>mmap</code> triggers a non-writable-buffer warning; it is harmless here, or map with <code>mmap.ACCESS_COPY</code>.</li>
-  <li>A skeleton built on the <code>meta</code> device leaves non-persistent buffers, such as the rotary <code>inv_freq</code>, unmaterialized, because they are not in the file. The simplest route is to build the skeleton directly on the GPU in BF16, then copy your tensors in. As a bonus, the untouched skeleton is milestone 6's random model.</li>
-  <li>Small models such as Qwen2.5-0.5B tie the LM head to the embedding (<code>tie_word_embeddings</code> in <code>config.json</code>), so the file has no <code>lm_head.weight</code>. Accept exactly that one missing key and tie the weights. Qwen's tokenizer also adds no begin-of-text token: prepend <code>&lt;|endoftext|&gt;</code> yourself so the first real token has a context.</li>
-  <li>Llama&#160;3's tokenizer prepends <code>&lt;|begin_of_text|&gt;</code> (128000) by default, and the chapter's numbers include it. If <span class="tok">&#9251;mat</span> comes out far from 75.5%, check <code>ids[0]</code>.</li>
-  <li>The logits at position <var>t</var> predict token <var>t</var>+1: score <code>log_softmax(logits[:-1])</code> against <code>ids[1:]</code>.</li>
-  <li>Time GPU work inside <code>torch.inference_mode()</code>, after a few warm-up steps, with <code>torch.cuda.synchronize()</code> before every clock read. For long contexts, ask for last-position logits only (recent <code>transformers</code> versions accept <code>logits_to_keep=1</code>): full float32 logits at <var>n</var> = 4,096 are 2.1&#160;GB.</li>
-  <li>A stop string can be split across two tokens. Check the tail of the decoded text after every step, not individual tokens.</li>
-  <li>If decompressed text turns to garbage after some token, encoder and decoder computed different probabilities at that step. Make the encoder call <var>f</var> on exactly the prefixes the decoder will, with the same shapes, dtype and device. Never encode with milestone 4's one-pass probabilities. Set <code>torch.use_deterministic_algorithms(True)</code> (with <code>CUBLAS_WORKSPACE_CONFIG=:4096:8</code>), log the first mismatching position, and compare the two CDFs there.</li>
-  <li>Quantize in float64 then int64: counts = floor(<var>p</var> &#183; (<var>T</var> &#8722; <var>V</var>)) + 1, cumulative sum, and use the actual final sum as the total. Keep the coder's state at about 62 bits and the total at or below 2<sup>30</sup>, so every token's interval stays non-empty after renormalizing.</li>
-  <li>Before blaming the coder, check that <code>tokenizer.decode(ids, clean_up_tokenization_spaces=False)</code> returns each corpus file exactly (minus the begin-of-text token). A lossy tokenizer round trip makes the whole compressor lossy.</li>
-  <li>Compression with the 8B model is slow: a window of <var>W</var> tokens costs <var>W</var> forward passes on both sides. Keep 8B test files near 10&#160;KB. If you want speed, the library's built-in cache (<code>use_cache=True</code>, <code>past_key_values</code>) is allowed as long as encoder and decoder make identical calls. Building a cache yourself is the Chapter&#160;12 project.</li>
-</ul>
-</details>
-
-<h3>Stretch goals</h3>
-<ul>
-  <li><strong>Bits vs size.</strong> Price your fresh prose with <code>HuggingFaceTB/SmolLM2-135M</code>, <code>-360M</code> and <code>-1.7B</code>, <code>Qwen/Qwen2.5-0.5B</code>, <code>-1.5B</code>, <code>-3B</code> and <code>-7B</code>, and Llama&#160;3.1&#160;8B. Plot bits per byte against parameter count on a log axis. Different families and data mean you get a trend, not a law; <a href="08-pretraining.html">Chapter&#160;8</a> has the real scaling laws.</li>
-  <li><strong>Check the training row.</strong> Run <code>FlopCounterMode</code> over a forward plus backward pass of a small model. The ratio to the forward pass alone should be close to 3, the 6<var>N</var> vs 2<var>N</var> of the <em>Worked numbers</em> box.</li>
-  <li><strong>The decoder is a sampler.</strong> Feed the decoder random bytes instead of a compressed file. It writes text, drawing each token in proportion to its probability. Check its statistics against milestone 3's sampler, and explain why the two must agree.</li>
-  <li><strong>Portability.</strong> Compress on one GPU model and decompress on another, or on the CPU. Does it survive? Explain the result with "deterministic up to floating-point rounding", and estimate what a portable llmzip would cost.</li>
-</ul>
+<section>
+<h2 id="check-yourself">Check yourself</h2>
+<p>Try to answer in your own words before you open each one.</p>
+<details class="deep-dive quiz"><summary>1. What goes into an LLM, and what comes out?</summary>
+<p>A sequence of tokens goes in. A probability for every token in the vocabulary comes out. The function does not return text. Separate code chooses a token from those probabilities.</p></details>
+<details class="deep-dive quiz"><summary>2. The function always gives the same probabilities for the same input. So why can you get different answers to the same prompt?</summary>
+<p>Because the next token is often drawn at random from those probabilities. One different choice changes the context, and then every later step can change too.</p></details>
+<details class="deep-dive quiz"><summary>3. You tell a chat model your name, and it uses your name ten messages later. Did it learn your name?</summary>
+<p>No. The weights are frozen during inference. The app sends the whole conversation again each time, so your name is part of the input. If you start a new conversation without it, the function has no way to know it.</p></details>
+<details class="deep-dive quiz"><summary>4. A model has 8 billion parameters, and each one takes 2 bytes. How big is it? What happens if you use 1 byte for each?</summary>
+<p>8 billion × 2 bytes = 16 GB. With 1 byte for each parameter it is half as big, 8 GB. The model then fits on smaller GPUs, and there is less to read for each token.</p></details>
+<details class="deep-dive quiz"><summary>5. Why does “just predicting the next token” lead to skills such as arithmetic?</summary>
+<p>Some tokens can only be predicted well by using the right skill or fact. The token after “23+19=” is an example. Training rewards better predictions, so it pushes the weights toward values that capture such skills.</p></details>
+<details class="deep-dive quiz"><summary>6. Why can a model give a wrong answer that sounds completely sure?</summary>
+<p>Training rewards likely text, not true text. Right and wrong answers come out of the same process. Nothing in the function checks whether a sentence is true.</p></details>
 </section>
 
+<!--task:01-->
+<section class="build">
+<h2 id="build-it"><span class="build-tag">Build it</span>You are the dice: write a story with a language model</h2>
+<p>A language model never writes a story on its own. It only says how likely each next word is. Something else has to choose. Today that is you.</p>
+<p>You write the generation loop from this chapter and let it choose in three ways: always the top word, by chance, and by hand. At the end you paint the story. Green words were likely, red words were a surprise.</p>
+<img class="task-img" src="tasks/img/01-1.png" alt="A short story about a cat and a clock. Every word has a color between red and green" loading="lazy">
+<div class="build-meta">
+  <span><b>Time</b>about 45 minutes</span>
+  <span><b>Needs</b>a laptop with 8 GB of memory, <code>torch</code>, <code>transformers</code> and <code>matplotlib</code>, and one download of about 720 MB</span>
+  <span><b>You get</b>a tiny story by you and a language model, painted by how likely each word was</span>
+</div>
+<p><a class="btn primary task-get" href="tasks/01-story-dice.ipynb" download>Get the notebook</a> <a class="btn task-get" href="tasks/01-story-dice-solution.ipynb" download>Solved version</a></p>
+<p class="small muted">First time with a notebook? <a href="index.html#notebooks">Here is how to open one.</a></p>
+<ol class="milestones">
+<li>
+<div class="ms-title">Call the function once</div>
+<p>This loads SmolLM2-360M, a small base model that runs on a normal laptop. The first run downloads about 720 MB. After that it comes from your disk.</p>
+<p><code>next_probs</code> is the function f from this chapter: token IDs go in, probabilities come out. Before you run it, guess the two printed numbers. How many probabilities are there, and what is their sum?</p>
+<pre><code><span class="k">import</span> random
+<span class="k">import</span> textwrap
+<span class="k">import</span> torch
+<span class="k">import</span> matplotlib.pyplot <span class="k">as</span> plt
+<span class="k">from</span> transformers <span class="k">import</span> AutoTokenizer, AutoModelForCausalLM
+
+name = <span class="s">"HuggingFaceTB/SmolLM2-360M"</span>
+tok = AutoTokenizer.from_pretrained(name)
+model = AutoModelForCausalLM.from_pretrained(name, dtype=torch.float32)
+
+<span class="k">def</span> <span class="f">next_probs</span>(ids):
+    <span class="k">with</span> torch.no_grad():                         <span class="c"># we only use the model</span>
+        scores = model(torch.tensor([ids])).logits[<span class="n">0</span>, -<span class="n">1</span>]
+    <span class="k">return</span> scores.softmax(dim=<span class="n">0</span>)                  <span class="c"># scores to probabilities</span>
+
+start = tok(<span class="s">"The cat sat on the"</span>).input_ids       <span class="c"># text to token IDs</span>
+probs = next_probs(start)
+print(start)
+print(len(probs), <span class="s">"probabilities, sum"</span>, round(probs.sum().item(), <span class="n">3</span>))</code></pre>
+<div class="task-see"><b>You should see</b>
+<pre class="task-out">[504, 2644, 2643, 335, 260]
+49152 probabilities, sum 1.0</pre>
+<p>Five tokens go in. One probability comes out for every token this model knows, and together they add up to 1. You may also see progress bars or a warning about <code>IProgress</code>. Both are fine.</p>
+</div>
+</li>
+<li>
+<div class="ms-title">Look at the five best guesses</div>
+<p>Nobody can read 49,152 numbers. So draw only the five largest. <code>topk(5)</code> finds them, and <code>tok.decode</code> turns an ID back into text.</p>
+<p>What would you write after “The cat sat on the”? Think of a word first, then run the cell.</p>
+<pre><code><span class="k">def</span> <span class="f">best_five</span>(probs):
+    top = probs.topk(<span class="n">5</span>)
+    <span class="k">return</span> top.indices.tolist(), top.values.tolist()
+
+<span class="k">def</span> <span class="f">word</span>(i):                                      <span class="c"># ID to text</span>
+    <span class="k">return</span> tok.decode(i).replace(<span class="s">"\n"</span>, <span class="s">"↵"</span>)       <span class="c"># ↵ is a new line</span>
+
+five, chances = best_five(probs)
+words = [word(i) <span class="k">for</span> i <span class="k">in</span> five]
+
+plt.figure(figsize=(<span class="n">6</span>, <span class="n">2.6</span>))
+plt.barh(words[::-<span class="n">1</span>], [<span class="n">100</span> * c <span class="k">for</span> c <span class="k">in</span> chances[::-<span class="n">1</span>]], color=<span class="s">"#e5b62b"</span>)
+plt.xlabel(<span class="s">"probability in %"</span>)
+plt.title(<span class="s">"The cat sat on the ..."</span>)
+plt.tight_layout()
+plt.show()</code></pre>
+<div class="task-see"><b>You should see</b>
+<img class="task-img" src="tasks/img/01-2.png" alt="Bar chart with table, floor, mat, bed and ground, all between 3 and 5 percent" loading="lazy">
+<p>The model is not sure at all. Even its best guess, “table”, gets only about 5%. Is your word there?</p>
+</div>
+</li>
+<li>
+<div class="ms-title">Write the loop</div>
+<p>One call gives one word. (A token is often a whole word, so we say “word” here.) A story needs the loop from this chapter: predict, choose, append, repeat.</p>
+<p>The loop does not care how the choice is made. It gets a function <code>choose</code> for that. The first one is simple: always take the top word. <code>argmax()</code> finds the place of the largest number, and <code>.item()</code> turns the result into a normal Python number.</p>
+<pre><code><span class="k">def</span> <span class="f">top_word</span>(probs):
+    <span class="k">return</span> ...  <span class="c"># the ID with the largest probability</span>
+
+<span class="k">def</span> <span class="f">write</span>(choose, n=<span class="n">30</span>):
+    ids = start
+    <span class="k">for</span> step <span class="k">in</span> range(n):
+        probs = ...  <span class="c"># 1. predict: call the model on ids</span>
+        next_id = ...  <span class="c"># 2. choose one ID</span>
+        ids = ...  <span class="c"># 3. append it: ids + a list with one item</span>
+    <span class="k">return</span> ids
+
+<span class="k">def</span> <span class="f">show</span>(ids):
+    print(textwrap.fill(tok.decode(ids), <span class="n">76</span>))
+
+boring = write(top_word)
+show(boring)</code></pre>
+<details class="deep-dive task-solution"><summary>Show the solution</summary>
+<pre><code><span class="k">def</span> <span class="f">top_word</span>(probs):
+    <span class="k">return</span> probs.argmax().item()  <span class="c"># the ID with the largest probability</span>
+
+<span class="k">def</span> <span class="f">write</span>(choose, n=<span class="n">30</span>):
+    ids = start
+    <span class="k">for</span> step <span class="k">in</span> range(n):
+        probs = next_probs(ids)  <span class="c"># 1. predict: call the model on ids</span>
+        next_id = choose(probs)  <span class="c"># 2. choose one ID</span>
+        ids = ids + [next_id]  <span class="c"># 3. append it: ids + a list with one item</span>
+    <span class="k">return</span> ids
+
+<span class="k">def</span> <span class="f">show</span>(ids):
+    print(textwrap.fill(tok.decode(ids), <span class="n">76</span>))
+
+boring = write(top_word)
+show(boring)</code></pre>
+</details>
+<div class="task-see"><b>You should see</b>
+<pre class="task-out">The cat sat on the table, and the cat sat on the table, and the cat sat on
+the table, and the cat sat on the table, and the cat sat</pre>
+<p>It works, and it is a terrible story. The model took the most likely word every time, and now it is stuck in a circle. Each “the cat sat on the table” makes the next one even more likely.</p>
+</div>
+</li>
+<li>
+<div class="ms-title">Let chance pick</div>
+<p>The fix is one idea: do not always take the top word. Throw dice. But the dice are not fair. A word with 20% should win twice as often as a word with 10%.</p>
+<p><code>random.choices(things, weights=...)</code> does exactly that. It returns a list, so take item <code>[0]</code>.</p>
+<pre><code><span class="k">def</span> <span class="f">dice</span>(probs):
+    five, chances = best_five(probs)
+    <span class="k">return</span> ...  <span class="c"># things? weights?</span>
+
+<span class="k">for</span> seed <span class="k">in</span> [<span class="n">0</span>, <span class="n">1</span>, <span class="n">2</span>]:
+    random.seed(seed)
+    lucky = write(dice)
+    show(lucky)
+    print()</code></pre>
+<details class="deep-dive task-solution"><summary>Show the solution</summary>
+<pre><code><span class="k">def</span> <span class="f">dice</span>(probs):
+    five, chances = best_five(probs)
+    <span class="k">return</span> random.choices(five, weights=chances)[<span class="n">0</span>]  <span class="c"># things? weights?</span>
+
+<span class="k">for</span> seed <span class="k">in</span> [<span class="n">0</span>, <span class="n">1</span>, <span class="n">2</span>]:
+    random.seed(seed)
+    lucky = write(dice)
+    show(lucky)
+    print()</code></pre>
+</details>
+<div class="task-see"><b>You should see</b>
+<pre class="task-out">The cat sat on the ground.  "What is it?"  "I think I have it, it looks like
+a snake. It's not a big one
+
+The cat sat on the table. She was very happy to see the cat, but the cat was
+very sad that he was not with his owner. The cat sat on the
+
+The cat sat on the ground with its head down. The cat looked up and saw the
+dog and its mouth was open. The cat looked at the dog and saw that the</pre>
+<p>Same model, same start. Only the way to choose changed, and now you get three different stories. They do not always make sense, but they move.</p>
+</div>
+</li>
+<li>
+<div class="ms-title">Now you are the dice</div>
+<p>This time you choose. At every step you see the five best guesses, and you pick one, from 1 to 5.</p>
+<p>Our picks are in a list, so the notebook runs without typing. Run it once like this. Then change some numbers and see where the story goes.</p>
+<pre><code>picks = [<span class="n">4</span>, <span class="n">2</span>, <span class="n">1</span>, <span class="n">1</span>, <span class="n">1</span>, <span class="n">1</span>, <span class="n">1</span>, <span class="n">4</span>, <span class="n">5</span>, <span class="n">1</span>, <span class="n">1</span>, <span class="n">1</span>, <span class="n">1</span>, <span class="n">1</span>, <span class="n">1</span>,
+         <span class="n">1</span>, <span class="n">1</span>, <span class="n">5</span>, <span class="n">1</span>, <span class="n">1</span>, <span class="n">1</span>, <span class="n">1</span>, <span class="n">3</span>, <span class="n">3</span>, <span class="n">1</span>, <span class="n">4</span>, <span class="n">2</span>, <span class="n">1</span>, <span class="n">1</span>, <span class="n">1</span>]
+
+ids = start
+<span class="k">for</span> pick <span class="k">in</span> picks:
+    five, chances = best_five(next_probs(ids))
+    menu = [<span class="s">f"</span>{n}<span class="s">:</span>{word(i)}<span class="s">"</span> <span class="k">for</span> n, i <span class="k">in</span> enumerate(five, <span class="n">1</span>)]
+    print(<span class="s">"  "</span>.join(menu), end=<span class="s">"  -&gt; "</span>)
+    <span class="c"># pick = int(input("your pick, 1 to 5: "))</span>
+    print(pick)
+    ids = ...  <span class="c"># append your pick. Lists count from 0</span>
+
+mine = ids
+print()
+show(mine)</code></pre>
+<details class="deep-dive task-solution"><summary>Show the solution</summary>
+<pre><code>picks = [<span class="n">4</span>, <span class="n">2</span>, <span class="n">1</span>, <span class="n">1</span>, <span class="n">1</span>, <span class="n">1</span>, <span class="n">1</span>, <span class="n">4</span>, <span class="n">5</span>, <span class="n">1</span>, <span class="n">1</span>, <span class="n">1</span>, <span class="n">1</span>, <span class="n">1</span>, <span class="n">1</span>,
+         <span class="n">1</span>, <span class="n">1</span>, <span class="n">5</span>, <span class="n">1</span>, <span class="n">1</span>, <span class="n">1</span>, <span class="n">1</span>, <span class="n">3</span>, <span class="n">3</span>, <span class="n">1</span>, <span class="n">4</span>, <span class="n">2</span>, <span class="n">1</span>, <span class="n">1</span>, <span class="n">1</span>]
+
+ids = start
+<span class="k">for</span> pick <span class="k">in</span> picks:
+    five, chances = best_five(next_probs(ids))
+    menu = [<span class="s">f"</span>{n}<span class="s">:</span>{word(i)}<span class="s">"</span> <span class="k">for</span> n, i <span class="k">in</span> enumerate(five, <span class="n">1</span>)]
+    print(<span class="s">"  "</span>.join(menu), end=<span class="s">"  -&gt; "</span>)
+    <span class="c"># pick = int(input("your pick, 1 to 5: "))</span>
+    print(pick)
+    ids = ids + [five[pick - <span class="n">1</span>]]  <span class="c"># append your pick. Lists count from 0</span>
+
+mine = ids
+print()
+show(mine)</code></pre>
+</details>
+<div class="task-see"><b>You should see</b>
+<p>One menu for every step, and then the whole story. Here are the first steps and the end:</p>
+<pre class="task-out">1: table  2: floor  3: mat  4: bed  5: ground  -&gt; 4
+1:,  2: and  3:.  4: with  5: in  -&gt; 2
+1: looked  2: pur  3: the  4: st  5: me  -&gt; 1
+1: at  2: up  3: around  4: out  5: down  -&gt; 1
+1: the  2: me  3: her  4: him  5: us  -&gt; 1
+1: clock  2: man  3: woman  4: dog  5: cat  -&gt; 1
+1:.  2: on  3:,  4: and  5: with  -&gt; 1
+1: It  2:↵  3: The  4: "  5: He  -&gt; 4
+1:I  2:It  3:What  4:Oh  5:You  -&gt; 5</pre>
+<pre class="task-out">The cat sat on the bed and looked at the clock. "You're late," he said.
+"I've been waiting for you all night." The clock struck twelve.</pre>
+<p>The model offered every word, but the story is yours. Most picks here are a simple 1. A few brave picks, like 4 and 5, decide where it goes.</p>
+<p>Some guesses are only the start of a word, like <code>pur</code> for “purred”. That is because the model works with tokens. The sign ↵ is a new line.</p>
+</div>
+</li>
+<li>
+<div class="ms-title">Paint the story</div>
+<p>How likely was each word? Walk through the finished text. At every place, show the model only the words before it. Then look up the probability of the word that really came next.</p>
+<p>You write the lookup. The drawing code is given.</p>
+<pre><code><span class="k">def</span> <span class="f">how_likely</span>(ids):
+    chances = []
+    <span class="k">for</span> i <span class="k">in</span> range(<span class="n">1</span>, len(ids)):
+        probs = next_probs(ids[:i])               <span class="c"># only the words before</span>
+        chance = ...  <span class="c"># the probability of the ID at place i</span>
+        chances.append(float(chance))
+    <span class="k">return</span> chances
+
+<span class="k">def</span> <span class="f">paint</span>(ids, title):
+    chances = how_likely(ids)
+    <span class="c"># the square root makes small chances easier to tell apart</span>
+    colors = [<span class="s">"lightgrey"</span>] + [plt.cm.RdYlGn(c ** <span class="n">0.5</span>) <span class="k">for</span> c <span class="k">in</span> chances]
+    plt.figure(figsize=(<span class="n">7.2</span>, <span class="n">1.9</span>))
+    x, line = <span class="n">0</span>, <span class="n">0</span>
+    <span class="k">for</span> i, color <span class="k">in</span> zip(ids, colors):
+        text = word(i)
+        <span class="k">if</span> x + len(text) &gt; <span class="n">60</span>:
+            x, line = <span class="n">0</span>, line + <span class="n">1</span>
+        plt.barh(-line, len(text), left=x, color=color, alpha=<span class="n">0.7</span>)
+        plt.text(x, -line, text, family=<span class="s">"monospace"</span>, va=<span class="s">"center"</span>)
+        x += len(text)
+    average = sum(chances) / len(chances)
+    plt.title(<span class="s">f"</span>{title}<span class="s">: </span>{average:<span class="s">.0%</span>}<span class="s"> on average</span><span class="s">"</span>)
+    plt.xlim(<span class="n">0</span>, <span class="n">60</span>)
+    plt.axis(<span class="s">"off"</span>)
+    plt.show()
+
+paint(boring, <span class="s">"always the top word"</span>)
+paint(lucky, <span class="s">"chance picks"</span>)
+paint(mine, <span class="s">"you pick"</span>)</code></pre>
+<details class="deep-dive task-solution"><summary>Show the solution</summary>
+<pre><code><span class="k">def</span> <span class="f">how_likely</span>(ids):
+    chances = []
+    <span class="k">for</span> i <span class="k">in</span> range(<span class="n">1</span>, len(ids)):
+        probs = next_probs(ids[:i])               <span class="c"># only the words before</span>
+        chance = probs[ids[i]]  <span class="c"># the probability of the ID at place i</span>
+        chances.append(float(chance))
+    <span class="k">return</span> chances
+
+<span class="k">def</span> <span class="f">paint</span>(ids, title):
+    chances = how_likely(ids)
+    <span class="c"># the square root makes small chances easier to tell apart</span>
+    colors = [<span class="s">"lightgrey"</span>] + [plt.cm.RdYlGn(c ** <span class="n">0.5</span>) <span class="k">for</span> c <span class="k">in</span> chances]
+    plt.figure(figsize=(<span class="n">7.2</span>, <span class="n">1.9</span>))
+    x, line = <span class="n">0</span>, <span class="n">0</span>
+    <span class="k">for</span> i, color <span class="k">in</span> zip(ids, colors):
+        text = word(i)
+        <span class="k">if</span> x + len(text) &gt; <span class="n">60</span>:
+            x, line = <span class="n">0</span>, line + <span class="n">1</span>
+        plt.barh(-line, len(text), left=x, color=color, alpha=<span class="n">0.7</span>)
+        plt.text(x, -line, text, family=<span class="s">"monospace"</span>, va=<span class="s">"center"</span>)
+        x += len(text)
+    average = sum(chances) / len(chances)
+    plt.title(<span class="s">f"</span>{title}<span class="s">: </span>{average:<span class="s">.0%</span>}<span class="s"> on average</span><span class="s">"</span>)
+    plt.xlim(<span class="n">0</span>, <span class="n">60</span>)
+    plt.axis(<span class="s">"off"</span>)
+    plt.show()
+
+paint(boring, <span class="s">"always the top word"</span>)
+paint(lucky, <span class="s">"chance picks"</span>)
+paint(mine, <span class="s">"you pick"</span>)</code></pre>
+</details>
+<div class="task-see"><b>You should see</b>
+<p>Red means unlikely, green means likely. The first word is grey, because nothing comes before it.</p>
+<img class="task-img" src="tasks/img/01-3.png" alt="The boring story. It starts red and orange and turns more and more green" loading="lazy">
+<img class="task-img" src="tasks/img/01-4.png" alt="The dice story, a mix of red, orange, yellow and green" loading="lazy">
+<img class="task-img" src="tasks/img/01-5.png" alt="The story picked by hand, also a mix of all colors" loading="lazy">
+<p>The first story gets greener with every round. The model becomes more and more sure, and the text becomes more and more boring. So the most likely text is not the best text. A good story needs some red.</p>
+</div>
+</li>
+</ol>
+<h3>Play with it</h3>
+<ul><li><strong>Really play.</strong> In step 5, remove the <code>#</code> in front of <code>pick = int(input(...))</code>. Now the notebook waits for you at every step.</li><li><strong>Paint your own words.</strong> Try <code>paint(tok("I had soup for lunch today").input_ids, "me")</code> with a sentence of yours. Then try a famous line. Which one surprises the model more?</li><li><strong>Start somewhere else.</strong> Change the text in <code>start</code>, for example to the first line of an email or a recipe.</li><li><strong>Play with a friend.</strong> Take turns to pick. One of you wants a happy end, the other a sad one.</li><li><strong>Wilder dice.</strong> In <code>best_five</code>, change 5 to 5000 and run step 4 again. Now rare words can win too. Is it better or worse?</li></ul>
+<p>You wrote the loop that runs inside every chatbot. The model gives probabilities, and a tiny piece of code makes the choice. <a href="14-sampling.html">Chapter 14</a> shows better dice.</p>
+<p>The lookup in the last step matters too. Training asks the same question, trillions of times: how likely did the model find the word that really came next? Then it moves the weights a little, so that the answer goes up.</p>
+<p class="small muted">Want something much bigger? The <a href="advanced-projects.html#adv-01">advanced project</a> for this chapter takes days, not an hour.</p>
+</section>
+<!--/task:01-->
+
 <section>
-<h2>Further reading</h2>
+<h2 id="further-reading">Further reading</h2>
 <ul>
   <li>Vaswani et al., <a href="https://arxiv.org/abs/1706.03762">Attention Is All You Need</a> (2017). The paper that introduced the transformer.</li>
   <li>Llama Team, Meta, <a href="https://arxiv.org/html/2407.21783">The Llama 3 Herd of Models</a> (2024). Data, architecture, pretraining and post-training of our running model, in detail.</li>
@@ -1511,7 +1867,6 @@ llmzip/
   <li>3Blue1Brown, <a href="https://www.3blue1brown.com/lessons/mini-llm/">Large Language Models explained briefly</a>. A short visual companion to this chapter.</li>
 </ul>
 </section>
-
 <footer id="chapter-nav"></footer>
 </main>
 </div>

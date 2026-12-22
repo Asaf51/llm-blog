@@ -4,6 +4,7 @@
    - reading progress bar
    - .stepper figures: step-by-step animated diagrams
    - .reveal elements: fade in when scrolled into view
+   - reading time, deep-dive toggle, links into closed <details>
    ========================================================================= */
 (function () {
   "use strict";
@@ -74,7 +75,7 @@
     heads.forEach(function (h) {
       if (!h.id) h.id = slug(h.textContent);
       if (onpage) {
-        var a = el("a", { href: "#" + h.id }, h.textContent);
+        var a = el("a", { href: "#" + h.id }, h.textContent.replace(/^Build it\s*/, "Build it: "));
         onpage.appendChild(a);
       }
     });
@@ -239,6 +240,45 @@
     });
   }
 
+  /* ---------------- reading aids ----------------
+     - "N min read" line under the chapter intro (main path only: no deep dives, no project)
+     - open / close all deep dives
+     - links into a closed <details> open it first */
+  function initReadingAids() {
+    var main = document.querySelector("main.article");
+    var head = main && main.querySelector(".chapter-head");
+    if (!head || !document.getElementById("chapter-nav")) return;
+    var dives = Array.prototype.slice.call(main.querySelectorAll("details.deep-dive:not(.quiz)")).filter(function (d) { return !d.closest("section.build"); });
+    var copy = main.cloneNode(true);
+    copy.querySelectorAll("details, section.build, script, style, svg, pre, .widget, #chapter-nav").forEach(function (n) { n.remove(); });
+    var minutes = Math.max(1, Math.round(copy.textContent.trim().split(/\s+/).length / 200));
+    var meta = el("div", { class: "read-meta" }, "<span>" + minutes + " min read</span>");
+    if (dives.length) {
+      meta.appendChild(el("span", null, dives.length + " optional deep dive" + (dives.length > 1 ? "s" : "")));
+      var btn = el("button", { type: "button", class: "btn" }, "Open all");
+      btn.addEventListener("click", function () {
+        var open = dives.some(function (d) { return !d.open; });
+        dives.forEach(function (d) { d.open = open; });
+        btn.textContent = open ? "Close all" : "Open all";
+      });
+      meta.appendChild(btn);
+    }
+    head.appendChild(meta);
+
+    function reveal() {
+      var id = decodeURIComponent(location.hash.slice(1));
+      var target = id && document.getElementById(id);
+      if (!target) return;
+      var opened = false;
+      for (var d = target.closest("details"); d; d = d.parentElement && d.parentElement.closest("details")) {
+        if (!d.open) { d.open = true; opened = true; }
+      }
+      if (opened) target.scrollIntoView();
+    }
+    window.addEventListener("hashchange", reveal);
+    reveal();
+  }
+
   /* ---------------- small helpers for widgets ---------------- */
   function fmtBytes(b) {
     var u = ["B", "KB", "MB", "GB", "TB", "PB"], i = 0;
@@ -262,7 +302,7 @@
 
   window.Blog = { CHAPTERS: CHAPTERS, onInView: onInView, fmtBytes: fmtBytes, fmtBytesBin: fmtBytesBin, fmtNum: fmtNum };
 
-  function init() { buildNav(); buildProgress(); initReveal(); initSteppers(); }
+  function init() { buildNav(); buildProgress(); initReveal(); initSteppers(); initReadingAids(); }
   if (document.readyState === "loading") document.addEventListener("DOMContentLoaded", init);
   else init();
 })();

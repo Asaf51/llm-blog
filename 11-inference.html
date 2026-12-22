@@ -86,37 +86,45 @@
 <header class="chapter-head">
   <div class="kicker">Part IV · Chapter 11</div>
   <h1>Inference: Prefill, Decode &amp; Memory</h1>
-  <p class="lede">Running a trained model is a loop of forward passes. This chapter shows exactly what one pass does on the hardware, why the first token and every later token are limited by different things, and how to predict speed and memory for any model on any machine.</p>
+  <p class="lede">Inference means running a trained model to get answers. This chapter shows what the hardware does while a model reads your prompt and writes its reply. At the end you can estimate the speed and the memory needs of a model with simple arithmetic.</p>
 </header>
 
 <div class="tldr">
-  <div class="tldr-title">In this chapter</div>
+  <div class="tldr-title">What you will learn</div>
   <ul>
-    <li>Why <b>prefill</b> (reading the prompt) is a big matrix-matrix multiply bound by compute, and <b>decode</b> (writing the answer) is a matrix-vector multiply bound by memory bandwidth.</li>
-    <li>One decode step of Llama&#160;3.1&#160;8B on an H100, kernel by kernel: 436&#160;MB and about 130&#160;&#181;s per layer, 15&#160;GB and 4.5&#160;ms per token.</li>
-    <li>The roofline applied to LLMs: decode does about <var>B</var> FLOPs per byte, so you need a batch of hundreds before the GPU's compute matters.</li>
-    <li>Latency metrics (TTFT, TPOT, E2E, goodput) and the one formula that predicts decode speed: <b>bandwidth &#247; bytes read per token</b>.</li>
-    <li>The full VRAM budget, what happens when a model does not fit (CPU offload, mmap, unified memory), multi-GPU splits, cold starts, and why output tokens cost more than input tokens.</li>
-    <li><strong>Build it:</strong> a predict-then-measure profiler that checks this chapter's formulas (decode bound, roofline knee, TTFT/TPOT, batching curve, VRAM edge, offload, cold start) against your own GPU and Llama&#160;3.1&#160;8B.</li>
+    <li>Why reading a prompt (<b>prefill</b>) and writing an answer (<b>decode</b>) are two very different jobs.</li>
+    <li>Why writing is limited by memory speed, and not by math.</li>
+    <li>One small division that predicts how fast a model can write.</li>
+    <li>What “time to first token” and “time per output token” mean.</li>
+    <li>Why servers handle many users at the same time.</li>
+    <li>What must fit in GPU memory, and what you can do when it does not fit.</li>
   </ul>
+  <p>Boxes marked “Go deeper” hold extra details. You can skip all of them and still follow the rest of the book.</p>
 </div>
 
 <section>
-<h2>Inference is a forward pass in a loop</h2>
+<h2 id="inference-is-a-forward-pass-in-a-loop">Inference is a forward pass in a loop</h2>
 
-<p>Training searched for good weights. Inference uses them. Once a model is trained, its weights are frozen: nothing about them changes when you send a request. Every request runs the same fixed function, the forward pass from <a href="06-transformer.html">Chapter 6</a>, again and again inside the generation loop from <a href="01-big-picture.html">Chapter 1</a> (predict, sample, append, repeat).</p>
+<p>Training searched for good weights. Inference uses them. The weights are now frozen, so no request ever changes them.</p>
 
-<p>That makes inference much lighter than training in one way. There is no backward pass, no gradients and no optimizer state. Training needs about 16 bytes per parameter (<a href="08-pretraining.html">Chapter 8</a>). Inference in BF16 needs 2 bytes per parameter for the weights, plus some per-request state. For Llama&#160;3.1&#160;8B that is 16.06&#160;GB of weights instead of about 128&#160;GB of training state.</p>
+<p>To write an answer, the model runs the same forward pass (<a href="06-transformer.html">Chapter 6</a>) again and again. This is the generation loop from <a href="01-big-picture.html">Chapter 1</a>: predict, pick a token, add it to the text, repeat.</p>
 
-<p>But inference is heavy in another way: it is a loop, and every iteration reads every weight matrix. Three kinds of data live in GPU memory while a model serves requests:</p>
+<p>While the model works, three kinds of data sit in GPU memory:</p>
 
 <ul>
-  <li><b>Weights</b>: read-only, shared by every request, and read in full on every forward pass.</li>
-  <li><b>The KV cache</b>: per request. For each token already processed, every layer stores that token's key and value vectors so they never have to be recomputed. It grows by one entry per token (<a href="12-kv-cache.html">Chapter 12</a> owns it; here we only need its size: 128&#160;KiB per token for Llama&#160;3.1&#160;8B in BF16).</li>
-  <li><b>Activations</b>: scratch space for the current pass, reused every step.</li>
+  <li><strong>Weights.</strong> This is what the model learned. All requests share them, and every pass reads almost all of them.</li>
+  <li><strong>The KV cache.</strong> For each token so far, every layer saves a key and a value (<a href="05-attention.html">Chapter 5</a>). So they never have to be computed again. Each request has its own cache, and it grows with every token. <a href="12-kv-cache.html">Chapter 12</a> is all about it.</li>
+  <li><strong>Activations.</strong> This is scratch space for the current pass. It is reused in every step.</li>
 </ul>
 
-<p>A request goes through two phases. <b>Prefill</b> runs the whole prompt through the model in one pass and produces the first output token. <b>Decode</b> then produces the remaining tokens one per pass. The two phases run the same layers with the same weights, yet they stress the hardware in opposite ways. Most of this chapter is about that difference.</p>
+<p>Every request goes through two phases:</p>
+
+<ol>
+  <li><strong>Prefill.</strong> The model reads the whole prompt in one pass. This pass also produces the first output token.</li>
+  <li><strong>Decode.</strong> The model writes the rest of the answer, one token per pass.</li>
+</ol>
+
+<p>Both phases use the same layers and the same weights. Yet different things slow them down. Most of this chapter is about that difference.</p>
 
 <figure class="f1 wide">
 <svg viewBox="0 0 1000 400" role="img" aria-label="Animated overview: the five prompt tokens pass through the 32-layer stack together in one prefill pass, then each new token passes through alone while the KV cache grows by one column per token.">
@@ -212,22 +220,36 @@
     <g class="anim wd"><text x="30" y="334">4</text><text x="30" y="386" fill="#3d8bd4">60 GB</text></g>
   </g>
 </svg>
-<figcaption><span class="fig-label">Figure 11.1</span> — One request from start to finish (animated, 12 s loop). Prefill pushes all prompt tokens through the 32 layers together and writes their K,V entries. Each decode pass pushes one token through, appends one KV column and streams all 15&#160;GB of weight matrices from memory again (the embedding table is only looked up, never streamed). Four passes, four full reads of the weights.</figcaption>
+<figcaption><span class="fig-label">Figure 11.1</span> — One request from start to finish (a 12-second loop). Prefill sends all prompt tokens through the 32 layers together. Each decode pass sends one token, adds one column to the KV cache, and reads 15 GB of weights again. The rest of the 16.06 GB is the embedding table, which is only looked up.</figcaption>
 </figure>
 
-<aside class="callout intuition"><div class="callout-title">Intuition: a full table scan per token</div>
-<p>Think of the weights as a 16&#160;GB read-only table with no index. Every forward pass is a full table scan. Prefill is one scan that serves all 2,000 prompt rows at once. Decode is a fresh full scan for every single output token, because the next token's input is not known until the previous scan finishes. You cannot pipeline across tokens of the same sequence. You can only make each scan serve more rows (batching), make the table smaller (quantization), or make the scan faster (more bandwidth).</p>
+<aside class="callout intuition"><div class="callout-title">Think of it like this: a book you must read again for every word</div>
+<p>Imagine that the weights are a huge book. To write one word, you must read the whole book. To write the next word, you read it all again. You cannot start on the next word early, because it depends on the word you are writing now.</p>
+<p>The prompt is different. All of its words are already known, so one reading of the book is enough for all of them.</p>
+<p>This leaves three ways to get more words out. Use a thinner book (quantization). Read faster (more memory speed). Or let many people share each reading (batching).</p>
 </aside>
+
+<details class="deep-dive"><summary>Go deeper: why inference needs less memory than training</summary>
+<p>Inference has no backward pass. So it needs no gradients and no optimizer state.</p>
+<ul>
+  <li>Training needs about 16 bytes per parameter (<a href="08-pretraining.html">Chapter 8</a>). For Llama 3.1 8B that is about 128 GB.</li>
+  <li>Inference in BF16 needs 2 bytes per parameter. For the same model that is 16.06 GB of weights, plus some memory for each request.</li>
+</ul>
+<p>The memory for each request is mostly the KV cache. In BF16, Llama 3.1 8B needs 128 KiB for every token.</p>
+<p>If you know databases, think of the weights as a 16 GB read-only table with no index. Every forward pass is a full table scan. Prefill is one scan that serves 2,000 prompt rows at once. Decode is a new full scan for every output token.</p>
+</details>
 </section>
 
 <section>
-<h2>Prefill and decode: the same layers, two different shapes</h2>
+<h2 id="prefill-and-decode-the-same-layers-two-different-shapes">Prefill and decode: the same layers, two different shapes</h2>
 
-<p><b>The problem.</b> A transformer layer is mostly matrix multiplications against weight matrices (<a href="02-numbers-and-hardware.html">Chapter 2</a>). How expensive a matmul is depends on its shape, and the shape depends on how many tokens you push through at once. Prefill and decode push very different numbers of tokens.</p>
+<p>A transformer layer mostly multiplies token vectors by weight matrices (<a href="02-numbers-and-hardware.html">Chapter 2</a>). In both phases these are the same matrices. What differs is how many tokens share each read of them.</p>
 
-<p><b>Prefill.</b> All prompt tokens are known up front. Stack their vectors into a matrix <var>X</var> with <var>n</var> rows (one per token) and <var>d</var>&#160;=&#160;4,096 columns. Every linear layer then computes <var>X</var>&#183;<var>W</var><sup>T</sup> for all rows in one call: a <b>GEMM</b> (general matrix-matrix multiply). Causal masking (<a href="05-attention.html">Chapter 5</a>) is what makes this legal: each position only looks at earlier positions, so all <var>n</var> positions can be computed in parallel and still give the same answer as one at a time. Prefill produces two things: the K and V vectors of every prompt token at every layer (written into the KV cache), and the logits for the <i>last</i> position, from which the first output token is sampled. Engines only run the LM head on that last row; the other <var>n</var>&#8722;1 rows never need logits.</p>
+<p><strong>Prefill: many tokens at once.</strong> The whole prompt is known before we start. So we stack its token vectors into one table, with one row per token, and send the table through the model. The GPU loads each weight once and uses it for every row. With 2,000 prompt tokens in one pass, each weight is used 2,000 times. The GPU is busy with math, so the speed of its math units sets the limit. We count this math in <strong>FLOPs</strong>: one FLOP is one multiplication or one addition, and a GFLOP is a billion of them. We say that prefill is <strong>compute-bound</strong>.</p>
 
-<p><b>Decode.</b> From then on, exactly one token per sequence is new. Its vector is a single row <var>x</var> of shape [1&#160;&#215;&#160;4,096]. Every linear layer becomes a <b>GEMV</b> (matrix-vector multiply). Attention needs the keys and values of all earlier tokens, and those are already in the KV cache, so the new token computes only its own q, k, v, appends k and v, and attends over everything cached.</p>
+<p><strong>Decode: one token at a time.</strong> Now only one token is new. The GPU loads each weight, uses it for that one token, and moves on. The math is done almost at once. The rest of the time, the math units wait for more weights to arrive from memory. We say that decode is <strong>memory-bound</strong>.</p>
+
+<p>The new token still needs the keys and values of all earlier tokens. They are waiting in the KV cache. So the new token computes only its own query, key and value, and then adds its key and value to the cache.</p>
 
 <figure class="stepper f2 wide" data-steps="6" data-interval="3600">
 <svg viewBox="0 0 1000 440" role="img" aria-label="Stepper comparing prefill and decode at the matrix level for the Wq projection of layer 1, with the KV cache of layer 1 below.">
@@ -427,62 +449,61 @@
   </g>
 </svg>
 <div class="step-captions">
-  <p data-step-only="1"><b>Step 1 · Prefill.</b> The 5 prompt tokens become 5 rows of <var>X</var>. One GEMM multiplies all of them by the query weights at once. The 33.5&#160;MB of <var>W</var><sub>q</sub> is read from memory once and used 5 times. With a real prompt of 2,000 tokens, each weight byte is used about 1,000 times: plenty of math per byte, so prefill is limited by compute.</p>
-  <p data-step-only="2"><b>Step 2 · Prefill writes the KV cache.</b> In the same pass, the K and V projections produce a key and a value for every prompt token at every layer. They are stored: 5 slots in layer 1, and the same in all 32 layers. Attention inside the pass compares each token with itself and the tokens before it.</p>
-  <p data-step-only="3"><b>Step 3 · First token.</b> After the last layer, only the final row matters for prediction. It goes through the LM head (4,096 &#8594; 128,256 logits), and the sampler picks &#8220;&#9251;mat&#8221;. This is the first output token; the time to reach it is the time to first token (TTFT).</p>
-  <p data-step-only="4"><b>Step 4 · Decode.</b> Now only one row is new. The same 33.5&#160;MB weight matrix is read again to multiply a single vector: about 1 FLOP per byte. The math takes nanoseconds; waiting for the bytes takes microseconds. One new K,V slot is appended and attention reads all 6.</p>
-  <p data-step-only="5"><b>Step 5 · And again.</b> Every decode step repeats the full weight read for a single token: 15.0&#160;GB across all layers and the LM head, for about 15&#160;GFLOP of math. The KV cache grows by one slot per layer per step.</p>
-  <p data-step-only="6"><b>Step 6 · Batching decode.</b> Four users' sequences each contribute their newest token. The four rows share one read of the weights, so four tokens cost about the same time as one. This is why servers batch. The catch: each sequence still reads its own KV cache, and those bytes grow with the batch.</p>
+  <p data-step-only="1"><b>Step 1 · Prefill.</b> The 5 prompt tokens become 5 rows of <var>X</var>, and one multiplication handles them all. The 33.5 MB matrix <var>W</var><sub>q</sub> is read once and used 5 times. A real prompt of 2,000 tokens gives about 1,000 FLOPs for every byte moved. That keeps the math units busy.</p>
+  <p data-step-only="2"><b>Step 2 · Prefill writes the KV cache.</b> The same pass makes a key and a value for every prompt token. They are saved: 5 slots in layer 1, and the same in all 32 layers. Each token is compared only with itself and the tokens before it.</p>
+  <p data-step-only="3"><b>Step 3 · First token.</b> Only the last row is needed to predict the next token. The LM head, the model’s output layer, turns its 4,096 numbers into 128,256 scores, one for each possible token. The sampler picks <span class="tok">␣mat</span>. The time up to here is the time to first token (TTFT).</p>
+  <p data-step-only="4"><b>Step 4 · Decode.</b> Now only one row is new. The same 33.5 MB matrix is read again, for a single vector. That is about 1 FLOP per byte. The math takes nanoseconds, but waiting for the bytes takes microseconds. One new slot is added to the cache, and attention reads all 6.</p>
+  <p data-step-only="5"><b>Step 5 · And again.</b> Every decode step reads the weights again for a single token. That is 15.0 GB for only about 15 GFLOP of math. The KV cache grows by one slot per layer.</p>
+  <p data-step-only="6"><b>Step 6 · Batching decode.</b> Four users each bring their newest token. The four rows share one read of the weights, so four tokens take about as long as one. The catch: each user still needs their own KV cache, and those bytes add up.</p>
 </div>
-<figcaption><span class="fig-label">Figure 11.2</span> — Prefill vs decode at the level of one weight matrix (layer 1's query projection of Llama&#160;3.1&#160;8B, BF16) and layer 1's KV cache. The other six matrices of the layer and the other 31 layers behave the same way.</figcaption>
+<figcaption><span class="fig-label">Figure 11.2</span> — Prefill and decode for one weight matrix: the query matrix of layer 1 in Llama 3.1 8B (BF16, so 2 bytes per weight). The other six matrices of the layer and the other 31 layers work the same way.</figcaption>
 </figure>
-
-<p>The FLOPs per token are the same in both phases: about 2<var>N</var>&#160;&#8776;&#160;16&#160;GFLOP for the weight matmuls, plus a small attention term that grows with position (<a href="06-transformer.html">Chapter 6</a>). What differs is <i>how many tokens share each weight read</i>. That single ratio decides which hardware limit you hit.</p>
 
 <div class="table-wrap">
 <table class="data">
   <tr><th></th><th>Prefill</th><th>Decode</th></tr>
-  <tr><td>Tokens per sequence per pass</td><td>all <var>n</var> prompt tokens (or a chunk of them)</td><td>1</td></tr>
-  <tr><td>Shape of each linear layer</td><td>[<var>n</var>&#160;&#215;&#160;<var>d</var>]&#183;<var>W</var><sup>T</sup>: GEMM</td><td>[1&#160;&#215;&#160;<var>d</var>]&#183;<var>W</var><sup>T</sup>: GEMV (or [<var>B</var>&#160;&#215;&#160;<var>d</var>] with batching)</td></tr>
-  <tr><td>FLOPs per weight byte (BF16)</td><td>&#8776;&#160;<var>n</var> (hundreds to thousands)</td><td>&#8776;&#160;<var>B</var> (1 at batch 1)</td></tr>
-  <tr><td>Limiting resource</td><td>compute (tensor-core FLOP/s)</td><td>memory bandwidth (bytes/s)</td></tr>
-  <tr><td>KV cache</td><td>writes <var>n</var> entries per layer</td><td>reads all entries, appends 1 per layer</td></tr>
-  <tr><td>Happens</td><td>once per request</td><td>once per output token</td></tr>
-  <tr><td>User-visible metric</td><td>time to first token (TTFT)</td><td>time per output token (TPOT)</td></tr>
+  <tr><td>New tokens per pass</td><td>all prompt tokens, or a large piece of them</td><td>1 per request</td></tr>
+  <tr><td>How often</td><td>once per request</td><td>once per output token</td></tr>
+  <tr><td>What limits it</td><td>compute</td><td>memory speed</td></tr>
+  <tr><td>KV cache</td><td>writes one entry per prompt token</td><td>reads all entries, adds one</td></tr>
+  <tr><td>What you notice</td><td>the wait before the first word</td><td>how fast the text appears after that</td></tr>
 </table>
 </div>
 
 <aside class="callout warn"><div class="callout-title">Common misconception</div>
-<p>&#8220;Long prompts are slow because the model does more work per token.&#8221; Per token, prefill does the same weight math as decode. It is just far more <i>efficient</i>, because thousands of tokens share each byte read from memory. On an H100, Llama&#160;3.1&#160;8B processes a 2,000-token prompt in about the time it takes to generate 10 tokens one by one (both are computed below). Only the attention part grows faster than linearly, and that matters only for very long prompts.</p>
+<p>“Long prompts are slow because each token is more work.” Per token, prefill does the same weight math as decode. It is just far more efficient, because thousands of tokens share each read. On an H100, Llama 3.1 8B reads a 2,000-token prompt in about the time it needs to write 10 tokens. Only the attention part grows faster than the prompt, and that matters only for very long prompts.</p>
 </aside>
+
+<details class="deep-dive"><summary>Go deeper: the same comparison in shapes and FLOPs</summary>
+<p>In prefill, the input <var>X</var> has <var>n</var> rows (one per token) and <var>d</var> = 4,096 columns. In decode, it has a single row. That changes the kind of multiplication:</p>
+<div class="table-wrap">
+<table class="data">
+  <tr><th></th><th>Prefill</th><th>Decode</th></tr>
+  <tr><td>Shape of each linear layer</td><td>[<var>n</var> × <var>d</var>]·<var>W</var><sup>T</sup></td><td>[1 × <var>d</var>]·<var>W</var><sup>T</sup>, or [<var>B</var> × <var>d</var>] with <var>B</var> sequences in a batch</td></tr>
+  <tr><td>Name</td><td><strong>GEMM</strong>: matrix times matrix</td><td><strong>GEMV</strong>: matrix times vector</td></tr>
+  <tr><td>FLOPs per weight byte (BF16)</td><td>≈ <var>n</var> (hundreds to thousands)</td><td>≈ <var>B</var> (1 at batch 1)</td></tr>
+</table>
+</div>
+<p>The FLOPs per token are the same in both phases. The weight matrices cost about 2<var>N</var> ≈ 16 GFLOP, where <var>N</var> is the number of parameters. Attention adds a small part that grows with the position of the token (<a href="06-transformer.html">Chapter 6</a>).</p>
+<p>Working on all rows at once is safe because of the causal mask (<a href="05-attention.html">Chapter 5</a>). Each token only looks at earlier positions. So the result is the same as going through the tokens one at a time.</p>
+<p>Prefill produces two things: the keys and values of every prompt token, and the scores for the <em>last</em> position. The other <var>n</var> − 1 rows never need scores. So engines run the LM head on the last row only.</p>
+</details>
 </section>
 
 <section>
-<h2>One decode step, byte by byte</h2>
+<h2 id="one-decode-step-byte-by-byte">One decode step, byte by byte</h2>
 
-<p>Let us follow one decode step of Llama&#160;3.1&#160;8B in BF16 on one H100 at batch size 1, and count every byte. The model's 16.06&#160;GB of weights sit in HBM (the GPU's main memory). The H100 can stream at most 3.35&#160;TB/s from HBM into its 132 streaming multiprocessors (SMs). Its 50&#160;MB L2 cache cannot help: a single layer is 436&#160;MB, so by the time the next step needs layer 1 again, layer 1 was evicted long ago. Every step streams every weight from HBM. (Hardware terms are defined in <a href="02-numbers-and-hardware.html">Chapter 2</a>.)</p>
+<p>Let us put numbers on one decode step. We run Llama 3.1 8B in BF16 on one H100 GPU, for one user. In BF16, each weight takes 2 bytes.</p>
 
-<p>Inside one layer, the step runs a short, fixed sequence of GPU kernels. Here they are with the bytes each must read and the minimum time at full bandwidth:</p>
+<ul>
+  <li><strong>Bytes to read:</strong> 15 GB of weights. The model has 16 GB in total. The rest is the embedding table, where the step looks up only a single row.</li>
+  <li><strong>Memory speed:</strong> at most 3.35 TB per second. This is called the <strong>memory bandwidth</strong>.</li>
+  <li><strong>Math:</strong> about 15 GFLOP, or 15 billion small calculations.</li>
+</ul>
 
-<div class="table-wrap">
-<table class="data">
-  <tr><th>Kernel (one layer, one token)</th><th>Work</th><th class="num">Weight bytes</th><th class="num">Min time @ 3.35 TB/s</th></tr>
-  <tr><td>RMSNorm</td><td>normalize the 4,096-vector</td><td class="num">8 KiB</td><td class="num">&#8776; 0</td></tr>
-  <tr><td>QKV projection</td><td>[1&#215;4096]&#183;[4096&#215;6144] (q 4,096 + k 1,024 + v 1,024)</td><td class="num">50.3 MB</td><td class="num">15.0 &#181;s</td></tr>
-  <tr><td>RoPE + KV append</td><td>rotate q,k; write k,v (4 KiB) into the cache</td><td class="num">&#8212;</td><td class="num">&#8776; 0</td></tr>
-  <tr><td>Attention</td><td>q against all <var>t</var> cached keys, weighted sum of values</td><td class="num"><var>t</var> &#215; 4 KiB of KV</td><td class="num">5.0 &#181;s at <var>t</var>&#160;=&#160;4,096</td></tr>
-  <tr><td>Output projection</td><td>[1&#215;4096]&#183;[4096&#215;4096]</td><td class="num">33.6 MB</td><td class="num">10.0 &#181;s</td></tr>
-  <tr><td>Residual add + RMSNorm</td><td>elementwise</td><td class="num">8 KiB</td><td class="num">&#8776; 0</td></tr>
-  <tr><td>Gate + up projections</td><td>[1&#215;4096]&#183;[4096&#215;28672]</td><td class="num">234.9 MB</td><td class="num">70.1 &#181;s</td></tr>
-  <tr><td>SiLU(gate) &#8857; up</td><td>elementwise on 14,336 values</td><td class="num">&#8212;</td><td class="num">&#8776; 0</td></tr>
-  <tr><td>Down projection</td><td>[1&#215;14336]&#183;[14336&#215;4096]</td><td class="num">117.4 MB</td><td class="num">35.1 &#181;s</td></tr>
-  <tr><td><b>Layer total</b></td><td></td><td class="num"><b>436.2 MB</b></td><td class="num"><b>130.2 &#181;s</b> (+ KV)</td></tr>
-</table>
-</div>
+<p>Now compare the two jobs. Loading the weights takes 15 GB ÷ 3.35 TB/s, which is about 4.5 ms. The math alone would take about 15 µs. So the math units sit idle for more than 99% of the step.</p>
 
-<p>Multiply by 32 layers: 13.96&#160;GB and 4.17&#160;ms. Add the LM head (1.05&#160;GB, 314&#160;&#181;s) and the sampler. The embedding table is the one weight tensor that is <i>not</i> streamed: the step gathers a single 8&#160;KiB row out of its 1.05&#160;GB. Total: <b>15.01&#160;GB per token, 4.48&#160;ms at the very best, so at most 223 tokens per second</b>. Meanwhile the math is about 15&#160;GFLOP, which the tensor cores could finish in 15&#160;&#181;s. They sit idle more than 99% of the step.</p>
-
-<p><b>223 or 209?</b> Most other chapters quote a simpler version of the same bound, which divides bandwidth by the whole model size: 3.35&#160;TB/s &#247; 16.06&#160;GB &#8776; <b>209 tok/s</b> (4.8&#160;ms per token). The only difference is the embedding table. The shortcut counts it as streamed; the strict count above does not, because only one row of it is read. So for models with untied embeddings the shortcut is slightly pessimistic (by the table's share of the bytes: 7% here, 1.5% for the 70B), and for models with tied embeddings, where that table is also the LM head and is read in full, it is exact. Use either for estimates: real efficiency moves the answer far more than 7%. This chapter uses the strict count.</p>
+<p>Could the GPU keep the weights closer to its math units? It does have a fast on-chip memory, called the L2 cache. But that holds only 50 MB, and a single layer has 436 MB of weights. When the next step needs layer 1 again, layer 1 is long gone. So every step loads everything from the GPU’s main memory. On an H100, this memory is called <strong>HBM</strong>.</p>
 
 <figure class="f3 wide">
 <svg viewBox="0 0 1000 500" role="img" aria-label="Animated: one decode step streams Llama 3.1 8B's weights layer by layer from HBM, through the L2 cache, into the 132 SMs. A playhead moves along a 4.48 millisecond timeline, and a zoom shows the kernels inside one layer.">
@@ -553,91 +574,161 @@
   </g>
   <path d="M388 440 V466" stroke="#1aa3a3" stroke-width="1.5"/>
 </svg>
-<figcaption><span class="fig-label">Figure 11.3</span> — One decode step of Llama&#160;3.1&#160;8B (BF16, batch 1) on an H100, animated. The red band scans the weights in memory order; the playhead below moves through the same 4.48&#160;ms (slowed down about 1,800&#215;). Times are lower bounds at the full 3.35&#160;TB/s; real kernels get roughly 70&#8211;90% of that.</figcaption>
+<figcaption><span class="fig-label">Figure 11.3</span> — One decode step of Llama 3.1 8B (BF16, one user) on an H100, slowed down about 1,800×. The red band shows which weights are being read. The times are the best possible. Real GPU programs reach roughly 70–90% of the full memory speed.</figcaption>
 </figure>
 
-<p><b>Measured reality.</b> Independent benchmarks of Llama&#160;3.1&#160;8B in BF16 on one H100 report about 152 tokens/s at concurrency 1 with vLLM or TensorRT-LLM (see Further reading). That is 6.6&#160;ms per token, or about 68% of the 223 tok/s ceiling. The missing third goes to:</p>
-<ul>
-  <li><b>Gaps between kernels.</b> A step launches a few hundred small kernels (roughly 8&#8211;10 per layer after fusion). Each has a startup cost and a tail where the last thread blocks finish while the rest of the GPU idles. Engines record the whole step as a CUDA Graph to cut CPU launch overhead (<a href="15-serving.html">Chapter 15</a>), but the tails remain.</li>
-  <li><b>Kernels that cannot saturate HBM.</b> The 33.5&#160;MB output projection takes 10&#160;&#181;s at full speed. Ramping 132 SMs up and down around it costs a noticeable fraction of that.</li>
-  <li><b>Synchronization with the CPU</b> for sampling, stop checks and scheduling the next step.</li>
-</ul>
+<p>A step of 4.5 ms means at most 223 tokens per second. Real systems do not get there. Independent benchmarks report about 152 tokens per second, which is 68% of the limit. The rest is lost in several small ways, such as gaps between pieces of GPU work and waiting for the CPU.</p>
 
-<p>A useful efficiency metric is <b>model bandwidth utilization</b> (MBU), defined by Databricks as achieved bandwidth &#247; peak bandwidth, where achieved bandwidth = (weight bytes + KV bytes read per step) &#247; TPOT. The H100 example runs at an MBU of about 68%. Good engines on big models reach 60&#8211;80%. Tiny models on very fast GPUs do worse, because each kernel moves so few bytes that fixed costs dominate.</p>
-
-<aside class="callout key"><div class="callout-title">Key takeaway</div>
-<p>At batch 1, a decode step is a memory copy in disguise: stream every weight byte once, do 2 FLOPs per weight on the way. Its time is set by bytes &#247; bandwidth, not by FLOPs. Per layer of Llama&#160;3.1&#160;8B: 436&#160;MB and about 130&#160;&#181;s on an H100. Per token: 15&#160;GB and 4.5&#160;ms.</p>
+<aside class="callout key"><div class="callout-title">In short</div>
+<p>For one user, a decode step is mostly a memory copy. The GPU loads almost every weight once and does two tiny calculations with it. The number of bytes divided by the memory bandwidth sets the time, and the math hardly matters.</p>
 </aside>
+
+<details class="deep-dive"><summary>Go deeper: one layer, kernel by kernel</summary>
+<p>A <strong>kernel</strong> is a small program that runs on the GPU. Each layer runs a short, fixed list of them. The table shows the bytes each one must read, and the shortest possible time at full bandwidth.</p>
+<div class="table-wrap">
+<table class="data">
+  <tr><th>Kernel (one layer, one token)</th><th>Work</th><th class="num">Weight bytes</th><th class="num">Min time at 3.35 TB/s</th></tr>
+  <tr><td>RMSNorm</td><td>normalize the 4,096 numbers</td><td class="num">8 KiB</td><td class="num">≈ 0</td></tr>
+  <tr><td>QKV projection</td><td>[1×4096]·[4096×6144] (q 4,096 + k 1,024 + v 1,024)</td><td class="num">50.3 MB</td><td class="num">15.0 µs</td></tr>
+  <tr><td>RoPE + KV append</td><td>rotate q and k, write k and v (4 KiB) into the cache</td><td class="num">none</td><td class="num">≈ 0</td></tr>
+  <tr><td>Attention</td><td>q against all <var>t</var> cached keys, weighted sum of values</td><td class="num"><var>t</var> × 4 KiB of KV</td><td class="num">5.0 µs at <var>t</var> = 4,096</td></tr>
+  <tr><td>Output projection</td><td>[1×4096]·[4096×4096]</td><td class="num">33.6 MB</td><td class="num">10.0 µs</td></tr>
+  <tr><td>Residual add + RMSNorm</td><td>number by number</td><td class="num">8 KiB</td><td class="num">≈ 0</td></tr>
+  <tr><td>Gate + up projections</td><td>[1×4096]·[4096×28672]</td><td class="num">234.9 MB</td><td class="num">70.1 µs</td></tr>
+  <tr><td>SiLU(gate) ⊙ up</td><td>number by number, on 14,336 values</td><td class="num">none</td><td class="num">≈ 0</td></tr>
+  <tr><td>Down projection</td><td>[1×14336]·[14336×4096]</td><td class="num">117.4 MB</td><td class="num">35.1 µs</td></tr>
+  <tr><td><b>Layer total</b></td><td></td><td class="num"><b>436.2 MB</b></td><td class="num"><b>130.2 µs</b> (+ KV)</td></tr>
+</table>
+</div>
+<p>Now add up the whole step:</p>
+<ul>
+  <li>32 layers: 13.96 GB and 4.17 ms.</li>
+  <li>The LM head: 1.05 GB and 314 µs.</li>
+  <li>The embedding table: one row of 8 KiB, out of 1.05 GB.</li>
+  <li>Total: <b>15.01 GB and 4.48 ms per token</b>, plus the sampler. That gives at most 223 tokens per second.</li>
+</ul>
+<p>The H100 has 132 processors, called streaming multiprocessors or SMs. Their math units (the tensor cores) could finish the 15 GFLOP in 15 µs. <a href="02-numbers-and-hardware.html">Chapter 2</a> explains these hardware words.</p>
+</details>
+
+<details class="deep-dive"><summary>Go deeper: 223 or 209 tokens per second?</summary>
+<p>Most other chapters use a simpler version of this limit. They divide the bandwidth by the whole model size: 3.35 TB/s ÷ 16.06 GB ≈ <b>209 tokens per second</b>, or 4.8 ms per token.</p>
+<p>The only difference is the embedding table. The shortcut counts it as read in full. The strict count above does not, because a step reads only one row.</p>
+<ul>
+  <li>Some models have a separate table for the LM head (<em>untied</em> embeddings, like this one). For them the shortcut is a little too low: 7% here, and 1.5% for the 70B model.</li>
+  <li>Other models use one table for both jobs (<em>tied</em> embeddings). The LM head reads that table in full, so the shortcut is exact.</li>
+</ul>
+<p>You can use either one for estimates. Real efficiency changes the answer far more than 7%. This chapter uses the strict count.</p>
+</details>
+
+<details class="deep-dive"><summary>Go deeper: where the missing third goes</summary>
+<p>The 152 tokens per second were measured with vLLM and TensorRT-LLM, one request at a time (see Further reading). That is 6.6 ms per token instead of 4.48 ms. Three things cost time:</p>
+<ul>
+  <li><b>Gaps between kernels.</b> A step starts a few hundred small kernels, roughly 8–10 per layer after some are merged. Each one takes time to start. Each one also has a slow end, where a few threads finish while the rest of the GPU waits. Engines record the whole step as a <em>CUDA Graph</em> to cut the starting cost (<a href="15-serving.html">Chapter 15</a>). The slow ends remain.</li>
+  <li><b>Kernels too small to reach full speed.</b> The 33.5 MB output projection takes only 10 µs at full speed. Getting 132 SMs started and stopped takes a noticeable part of that.</li>
+  <li><b>Waiting for the CPU.</b> The CPU helps with sampling, checks whether to stop, and plans the next step.</li>
+</ul>
+<p>Databricks gave this efficiency a name: <b>model bandwidth utilization</b> (MBU). It is the bandwidth you achieve divided by the peak bandwidth. The achieved bandwidth is (weight bytes + KV bytes read per step) ÷ time per token. Here the MBU is about 68%.</p>
+<p>Good engines reach 60–80% on big models. Tiny models on very fast GPUs do worse. Each kernel moves so few bytes that the fixed costs take over.</p>
+</details>
 </section>
 
 <section>
-<h2>The roofline, applied to LLMs</h2>
+<h2 id="the-roofline-applied-to-llms">The roofline, applied to LLMs</h2>
 
-<p><a href="02-numbers-and-hardware.html">Chapter 2</a> introduced the roofline model: a kernel's speed is the smaller of peak compute and (arithmetic intensity &#215; bandwidth), where arithmetic intensity <var>I</var> is FLOPs per byte moved. The crossover, the <b>ridge point</b>, is 295 FLOPs/byte for an H100 in BF16. Now we apply it to the two phases of inference.</p>
+<p>How can you tell in advance whether compute or memory will be the limit? <a href="02-numbers-and-hardware.html">Chapter 2</a> gave us a tool for this, the roofline model. It asks one question: how much math do we do for each byte we load?</p>
 
-<h3>Decode: intensity equals batch size</h3>
+<p>In the time an H100 needs to load one byte, it can do about 295 FLOPs in BF16. This number is called the <strong>ridge point</strong>. Do less math per byte, and the math units wait for memory. Do more, and memory waits for the math units.</p>
 
-<p>Take a decode step with <var>B</var> sequences in the batch. Each weight is a number of <var>b</var> bytes, read once per step. Each sequence uses it for one multiply and one add: 2 FLOPs. So:</p>
-
-<div class="formula">
-  <var>I</var><sub>decode</sub> &#8776; <span class="frac"><span>2 &#183; <var>N</var> &#183; <var>B</var></span><span><var>b</var> &#183; <var>N</var></span></span> = <span class="frac"><span>2<var>B</var></span><span><var>b</var></span></span>
-  <span class="where">where <var>N</var> = parameters read per step, <var>B</var> = sequences in the batch, <var>b</var> = bytes per weight (2 for BF16, 1 for FP8, about 0.5 for 4-bit). In BF16 the intensity is simply <var>I</var>&#160;&#8776;&#160;<var>B</var> FLOPs per byte.</span>
-</div>
-
-<p>So decode becomes compute-bound only when 2<var>B</var>/<var>b</var> reaches the ridge, at a batch of <var>B</var>* = ridge &#215; <var>b</var>/2:</p>
+<p>Now look at our two phases in BF16:</p>
 
 <ul>
-  <li><b>H100, BF16 weights and math:</b> <var>B</var>* = 295 &#215; 2/2 = <b>295 sequences</b>.</li>
-  <li><b>H100, FP8 weights and FP8 math:</b> half the bytes but also twice the FLOP/s (ridge 591), so <var>B</var>* = 591 &#215; 1/2 &#8776; 295 again. FP8 makes every step about twice as fast; it does not change where the knee is.</li>
-  <li><b>H100, 4-bit weights with BF16 math</b> (&#8220;W4A16&#8221;, <a href="13-quantization.html">Chapter 13</a>): <var>B</var>* = 295 &#215; 0.5/2 &#8776; <b>74</b>. Weight-only quantization reaches the compute roof at much smaller batches.</li>
-  <li><b>RTX 4090, BF16:</b> ridge about 164, so <var>B</var>* &#8776; 164. <b>Apple M5 Max:</b> ridge about 95, so <var>B</var>* &#8776; 95.</li>
+  <li><strong>Decode for one user</strong> does about 1 FLOP per byte. That is far below 295, so it is memory-bound.</li>
+  <li><strong>Decode for a batch</strong> does about 1 FLOP per byte <em>for each sequence</em>. A sequence is the text of one request, and a batch is several sequences that run together. By this count, it takes about 295 of them to keep an H100 busy.</li>
+  <li><strong>Prefill</strong> does up to about 1 FLOP per byte for each prompt token. A few hundred tokens are enough to make it compute-bound, even with a single request.</li>
 </ul>
 
-<h3>The catch: the KV cache does not batch</h3>
+<h3>The catch: every sequence has its own KV cache</h3>
 
-<p>Weights are shared by every sequence in the batch. KV caches are not: each sequence's attention reads its own history. For one sequence at context length <var>c</var>, per layer, attention does 4&#183;<var>d</var>&#183;<var>c</var> FLOPs (scores and weighted sum over 32 query heads of 128 dimensions) and reads <var>c</var>&#160;&#215;&#160;4&#160;KiB of K and V. That is 4 FLOPs per byte for Llama&#160;3.1&#160;8B, because each cached KV head serves 4 query heads (GQA; <a href="05-attention.html">Chapter 5</a> derives this). In general it is about <var>h</var>/<var>h</var><sub>kv</sub> FLOPs per byte in BF16, no matter how large the batch.</p>
+<p>A batch shares the weights, but it cannot share the KV caches. Each sequence has to read its own history at every step. In Llama 3.1 8B, this reading gives only about 4 FLOPs per byte, no matter how large the batch is.</p>
 
-<p>Worked example: <var>B</var>&#160;=&#160;128 sequences, each with 2,048 tokens of context. Weights: 15.0&#160;GB. KV: 128 &#215; 2,048 &#215; 128&#160;KiB = 34.4&#160;GB. FLOPs: 128 &#215; (15.0&#160;GFLOP of weight matmuls + 1.07&#160;GFLOP of attention) = 2.06&#160;TFLOP. Intensity = 2.06e12 / 49.4e9 &#8776; <b>42 FLOPs/byte</b>, far below the ridge, even though the weight matmuls alone would be at 122. With realistic contexts, decode on an H100 stays memory-bound at every batch size that fits in memory. Shrinking the KV cache (GQA, MLA, KV quantization) attacks exactly this; <a href="12-kv-cache.html">Chapter 12</a> covers it.</p>
-
-<h3>Prefill: intensity equals chunk length</h3>
-
-<p>In prefill the &#8220;batch&#8221; is the <var>n</var> tokens of the prompt (or of the chunk processed in one pass). By the same argument the weight matmuls do about <var>n</var> FLOPs per byte in BF16, until the activation traffic (which also grows with <var>n</var>) starts to count. For the query projection with <var>n</var>&#160;=&#160;2,000: 2&#183;2000&#183;4096&#183;4096 FLOPs over 2&#183;(4096&#183;4096 + 2&#183;2000&#183;4096) bytes &#8776; 1,010 FLOPs/byte. Any prompt chunk above a few hundred tokens is compute-bound on an H100. A short prompt of 30 tokens is not; it behaves like a batch-30 decode step.</p>
+<p>So with realistic text lengths, decode on an H100 stays memory-bound at every batch size that fits in its memory.</p>
 
 <figure class="wide">
 <svg id="ch11-roof" viewBox="0 0 1000 540" role="img" aria-label="Log-log roofline plot for an H100 in BF16 with decode points for batch sizes 1 to 512, decode points including 2K tokens of KV cache per sequence, and prefill points for chunks of 128 to 8192 tokens."></svg>
-<figcaption><span class="fig-label">Figure 11.4</span> — The H100 BF16 roofline (bandwidth roof 3.35&#160;TB/s, compute roof 989&#160;TFLOP/s, ridge 295) with Llama&#160;3.1&#160;8B's operating points, computed from the exact layer shapes. Blue: decode, weights only, <var>B</var> = 1&#8230;512. Teal: decode with 2,048 tokens of KV cache per sequence (hollow points do not fit in 80&#160;GB). Red: prefill chunks. Points are drawn at the roof, i.e. as upper bounds; real kernels land 20&#8211;40% lower.</figcaption>
+<figcaption><span class="fig-label">Figure 11.4</span> — The BF16 roofline of an H100, with Llama 3.1 8B on it. Blue: decode, counting only the weights, for batches of 1 to 512. Teal: decode when each sequence also has 2,048 tokens of KV cache. Hollow points do not fit in 80 GB. Red: prefill. The points show the best possible speed, and real GPU programs land 20–40% lower.</figcaption>
 </figure>
 
-<aside class="callout key"><div class="callout-title">Key takeaway</div>
-<p>Decode intensity &#8776; 2<var>B</var>/<var>b</var> for the weights, and only about <var>h</var>/<var>h</var><sub>kv</sub> for the KV cache. Prefill intensity &#8776; chunk length. So prefill saturates compute with one request, while decode needs hundreds of concurrent sequences to approach compute limits, and long contexts push it back to the memory roof anyway.</p>
+<aside class="callout key"><div class="callout-title">In short</div>
+<p>Prefill has plenty of math for each byte, so a single request can keep the GPU busy. Decode has very little. Even large batches rarely change that, because every sequence brings its own KV cache.</p>
 </aside>
+
+<details class="deep-dive"><summary>Go deeper: how large must a batch be?</summary>
+<p>The FLOPs per byte are called the <em>arithmetic intensity</em>, <var>I</var>. The roofline says that the speed of a kernel is at most the smaller of two numbers: the peak FLOP/s, and <var>I</var> × bandwidth. They are equal at the ridge point.</p>
+<p>In a decode step, each weight is read once. Each sequence uses it for one multiply and one add, which is 2 FLOPs. So:</p>
+<div class="formula">
+  <var>I</var><sub>decode</sub> ≈ <span class="frac"><span>2 · <var>N</var> · <var>B</var></span><span><var>b</var> · <var>N</var></span></span> = <span class="frac"><span>2<var>B</var></span><span><var>b</var></span></span>
+  <span class="where"><var>N</var>: parameters read per step. <var>B</var>: sequences in the batch. <var>b</var>: bytes per weight (2 for BF16, 1 for FP8, about 0.5 for 4-bit). In BF16, <var>I</var> ≈ <var>B</var>.</span>
+</div>
+<p>Decode reaches the compute limit when 2<var>B</var>/<var>b</var> equals the ridge point. We call that batch size <var>B</var>* = ridge × <var>b</var>/2. This counts only the weights:</p>
+<ul>
+  <li><b>H100, BF16 weights and math:</b> <var>B</var>* = 295 × 2/2 = <b>295 sequences</b>.</li>
+  <li><b>H100, FP8 weights and math:</b> half the bytes, but also twice the FLOP/s, so the ridge is 591. Then <var>B</var>* = 591 × 1/2 ≈ 295 again. FP8 makes every step about twice as fast, but the turning point stays where it was.</li>
+  <li><b>H100, 4-bit weights with BF16 math</b> (called “W4A16”, <a href="13-quantization.html">Chapter 13</a>): <var>B</var>* = 295 × 0.5/2 ≈ <b>74</b>. If only the weights are smaller, a much smaller batch is enough.</li>
+  <li><b>RTX 4090, BF16:</b> the ridge is about 164, so <var>B</var>* ≈ 164.</li>
+  <li><b>Apple M5 Max:</b> the ridge is about 95, so <var>B</var>* ≈ 95.</li>
+</ul>
+</details>
+
+<details class="deep-dive"><summary>Go deeper: the KV cache in FLOPs and bytes</summary>
+<p>Take one sequence with <var>c</var> tokens of context. In each layer, attention does 4·<var>d</var>·<var>c</var> FLOPs: the scores and the weighted sum, over 32 query heads of size 128. It reads <var>c</var> × 4 KiB of keys and values.</p>
+<p>That is 4 FLOPs per byte, because each saved key/value head serves 4 query heads (GQA, <a href="05-attention.html">Chapter 5</a>). In general, it is about <var>h</var>/<var>h</var><sub>kv</sub> FLOPs per byte in BF16: query heads divided by key/value heads. The batch size does not appear.</p>
+<p><b>Example:</b> <var>B</var> = 128 sequences, each with 2,048 tokens of context.</p>
+<ul>
+  <li>Weights to read: 15.0 GB.</li>
+  <li>KV to read: 128 × 2,048 × 128 KiB = 34.4 GB.</li>
+  <li>Math: 128 × (15.0 GFLOP for the weights + 1.07 GFLOP for attention) = 2.06 TFLOP.</li>
+  <li>Intensity: 2.06e12 / 49.4e9 ≈ <b>42 FLOPs per byte</b>.</li>
+</ul>
+<p>This is far below 295. The weight multiplications alone would be at 122. Making the KV cache smaller (GQA, MLA, KV quantization) helps with exactly this problem. <a href="12-kv-cache.html">Chapter 12</a> covers it.</p>
+</details>
+
+<details class="deep-dive"><summary>Go deeper: how long must a prompt be?</summary>
+<p>In prefill, the “batch” is the <var>n</var> tokens handled in one pass. Engines often cut a long prompt into pieces, called <em>chunks</em>, and then <var>n</var> is the chunk length.</p>
+<p>At first, the weight multiplications do about <var>n</var> FLOPs per byte in BF16. But the token vectors must be moved too, and those bytes also grow with <var>n</var>. For the query projection with <var>n</var> = 2,000:</p>
+<ul>
+  <li>FLOPs: 2·2000·4096·4096.</li>
+  <li>Bytes: 2·(4096·4096 + 2·2000·4096). The first part is the weights, the second is the vectors going in and out.</li>
+  <li>Result: about 1,010 FLOPs per byte.</li>
+</ul>
+<p>Any chunk above a few hundred tokens is compute-bound on an H100. A short prompt of 30 tokens is not. It behaves like a decode step with a batch of 30.</p>
+</details>
 </section>
 
 <section>
-<h2>Latency: TTFT, TPOT and the shape of a response</h2>
+<h2 id="latency-ttft-tpot-and-the-shape-of-a-response">Latency: TTFT, TPOT and the shape of a response</h2>
 
-<p>Because the two phases are limited by different things, one number cannot describe inference speed. The industry uses a small set of metrics. Tools differ slightly in their exact definitions (for example whether network time counts), so always check what a benchmark measured.</p>
+<p>The two phases have different limits, so one number cannot describe the speed of a model. You need two:</p>
 
 <ul>
-  <li><b>Time to first token (TTFT)</b>: from sending the request to receiving the first output token. It includes network, queueing, tokenization, the whole prefill, and sampling the first token. Long prompts and busy servers raise it.</li>
-  <li><b>Time per output token (TPOT)</b>: the average gap between output tokens after the first one: (E2E&#160;&#8722;&#160;TTFT)&#160;/&#160;(<var>n</var><sub>out</sub>&#160;&#8722;&#160;1). <b>Inter-token latency (ITL)</b> is the individual gaps; their distribution matters, because a gap spikes when the server squeezes another request's prefill between your decode steps (<a href="15-serving.html">Chapter 15</a>).</li>
-  <li><b>End-to-end latency (E2E)</b>: the whole response.</li>
-  <li><b>Throughput</b>: per user it is 1/TPOT (what one reader sees). Aggregate throughput is total output tokens per second across all users on the machine (what the operator pays for).</li>
-  <li><b>Goodput</b>: aggregate throughput counting only requests that met their service-level objectives, for example TTFT&#160;&#8804;&#160;500&#160;ms and TPOT&#160;&#8804;&#160;50&#160;ms. A server can raise raw throughput by batching harder while its goodput falls.</li>
+  <li><strong>Time to first token (TTFT)</strong> is how long you wait until the first token appears. It includes the network, waiting in a queue, tokenization, the whole prefill, and picking the first token. Long prompts and busy servers make it longer.</li>
+  <li><strong>Time per output token (TPOT)</strong> is the average gap between the tokens after that. This is the decode speed.</li>
 </ul>
+
+<p>Together they give the <strong>end-to-end latency (E2E)</strong>, the time for the whole answer. You wait for the first token, and then for one gap per remaining token:</p>
 
 <div class="formula">
-  E2E = TTFT + (<var>n</var><sub>out</sub> &#8722; 1) &#183; TPOT
-  <span class="where">where <var>n</var><sub>out</sub> = number of output tokens. TTFT is dominated by prefill (compute-bound); TPOT by decode (memory-bound).</span>
+  E2E = TTFT + (<var>n</var><sub>out</sub> − 1) · TPOT
+  <span class="where"><var>n</var><sub>out</sub>: the number of output tokens.</span>
 </div>
 
-<p><b>Worked example.</b> Llama&#160;3.1&#160;8B in BF16 on one idle H100, a 2,000-token prompt, 500 output tokens.</p>
+<p><strong>Example.</strong> Llama 3.1 8B in BF16 runs on one idle H100. The prompt has 2,000 tokens and the answer has 500.</p>
 <ul>
-  <li><b>Prefill FLOPs.</b> The 32 layers hold 6.98&#160;B parameters, so the weight matmuls cost 2&#160;&#215;&#160;6.98e9&#160;&#215;&#160;2,000 = 27.9&#160;TFLOP. Attention adds about 2&#183;<var>L</var>&#183;<var>d</var>&#183;<var>n</var><sup>2</sup> = 2&#160;&#215;&#160;32&#160;&#215;&#160;4,096&#160;&#215;&#160;2,000<sup>2</sup> = 1.05&#160;TFLOP (the causal half of the <var>n</var>&#160;&#215;&#160;<var>n</var> score and value products). The LM head runs on one row only. Total &#8776; 29.0&#160;TFLOP.</li>
-  <li><b>Prefill time.</b> At an assumed 50% of the 989&#160;TFLOP/s peak (a typical model FLOPs utilization, MFU, for prefill): 29.0e12 / 4.95e14 &#8776; <b>59&#160;ms</b>. With a few milliseconds of network and scheduling, TTFT &#8776; 62&#160;ms.</li>
-  <li><b>Decode.</b> At the measured ~152 tok/s, TPOT &#8776; 6.6&#160;ms.</li>
-  <li><b>E2E</b> = 0.062 + 499 &#215; 0.0066 &#8776; <b>3.36&#160;s</b>. Decode is 98% of the wall time even though the prompt was four times longer than the answer.</li>
+  <li><strong>TTFT:</strong> we estimate about 59 ms for prefill. With a few milliseconds for the network and scheduling, TTFT is about 62 ms.</li>
+  <li><strong>TPOT:</strong> at the measured 152 tokens per second, each token takes about 6.6 ms.</li>
+  <li><strong>E2E:</strong> 0.062 s + 499 × 0.0066 s ≈ 3.36 s.</li>
 </ul>
+
+<p>Decode takes 98% of the time, even though the prompt is four times longer than the answer.</p>
 
 <figure class="f5 wide">
 <svg viewBox="0 0 1000 330" role="img" aria-label="Animated latency timeline from 0 to 200 milliseconds: about 3 ms of network and queueing, 59 ms of prefill, the first token at 62 ms, then one token every 6.6 ms.">
@@ -678,52 +769,66 @@
     <animate attributeName="x2" values="80;960;960" keyTimes="0;0.7;1" dur="8s" repeatCount="indefinite"/>
   </line>
 </svg>
-<figcaption><span class="fig-label">Figure 11.5</span> — The first 200&#160;ms of the worked example, to scale (animated). The screen stays empty for the whole prefill, then tokens arrive at a steady cadence set by memory bandwidth. Network and queueing time are illustrative; on a busy server queueing can dominate TTFT.</figcaption>
+<figcaption><span class="fig-label">Figure 11.5</span> — The first 200 ms of the example, drawn to scale. The screen stays empty during prefill, and then tokens arrive at a steady pace. Network and queue times are illustrative. On a busy server, the queue can be the largest part of TTFT.</figcaption>
 </figure>
 
-<p>For reference: a TPOT of 50&#160;ms is 20 tok/s, faster than most people read. Reasoning models change the picture, because their hidden thinking tokens are output tokens too: thousands of them can pass before the first visible word, so the user-perceived &#8220;TTFT&#8221; becomes TTFT plus <var>n</var><sub>think</sub>&#160;&#215;&#160;TPOT (<a href="10-reasoning.html">Chapter 10</a>).</p>
+<p>What is a good TPOT? At 50 ms you get 20 tokens per second, which is faster than most people read. Reasoning models are a special case (<a href="10-reasoning.html">Chapter 10</a>). Their hidden thinking tokens are output tokens too. Thousands of them can pass before you see the first word, so the wait feels much longer.</p>
+
+<p>Two more words matter when many people share one server:</p>
+<ul>
+  <li><strong>Throughput</strong> is the number of output tokens per second. For one user, it is 1 ÷ TPOT. For the whole machine, it is the total over all users, and this is what the operator pays for.</li>
+  <li><strong>Goodput</strong> counts only the requests that were fast enough. For example, the goal may be a TTFT of at most 500 ms and a TPOT of at most 50 ms. A server can raise its throughput while its goodput falls.</li>
+</ul>
+
+<details class="deep-dive"><summary>Go deeper: where the 59 ms of prefill come from</summary>
+<p>First count the FLOPs for the 2,000-token prompt:</p>
+<ul>
+  <li><b>Weights.</b> The 32 layers hold 6.98 B parameters. Each one costs 2 FLOPs per token: 2 × 6.98e9 × 2,000 = 27.9 TFLOP.</li>
+  <li><b>Attention.</b> About 2·<var>L</var>·<var>d</var>·<var>n</var><sup>2</sup> = 2 × 32 × 4,096 × 2,000<sup>2</sup> = 1.05 TFLOP. Here <var>L</var> is the number of layers. This counts only the half of the score table that the causal mask allows.</li>
+  <li><b>LM head.</b> It runs on one row only, so it adds almost nothing.</li>
+  <li><b>Total:</b> about 29.0 TFLOP.</li>
+</ul>
+<p>Then divide by the speed. An H100 can do 989 TFLOP/s at its peak. We assume that prefill reaches 50% of it, which is a typical value. This share is called <b>MFU</b>, model FLOPs utilization. So the time is 29.0e12 / 4.95e14 ≈ <b>59 ms</b>.</p>
+<p>That is about 34,000 prompt tokens per second, or about 29 µs of GPU time for each one.</p>
+</details>
+
+<details class="deep-dive"><summary>Go deeper: reading a benchmark, and inter-token latency</summary>
+<p>Tools define these numbers in slightly different ways. For example, some count network time and others do not. Always check what a benchmark measured.</p>
+<p>TPOT is an average: (E2E − TTFT) / (<var>n</var><sub>out</sub> − 1). <b>Inter-token latency (ITL)</b> looks at each gap on its own. This matters because some gaps are much longer than others. A gap jumps when the server squeezes the prefill of another request between two of your decode steps (<a href="15-serving.html">Chapter 15</a>).</p>
+<p>The speed goals that a service sets for itself are called <em>service-level objectives</em>. Goodput counts the requests that meet them.</p>
+<p>For a reasoning model with <var>n</var><sub>think</sub> hidden tokens, the wait that a user feels is TTFT + <var>n</var><sub>think</sub> × TPOT.</p>
+</details>
 </section>
 
 <section>
-<h2>The decode speed limit: bandwidth &#247; bytes per token</h2>
+<h2 id="the-decode-speed-limit-bandwidth-bytes-per-token">The decode speed limit: bandwidth &#247; bytes per token</h2>
 
-<p>Everything so far collapses into one formula that predicts decode speed on any hardware, for any dense model, at batch 1:</p>
+<p>We can now predict how fast a model can write for one user, on any hardware. It takes one division:</p>
 
 <div class="formula">
-  tokens/s &#8804; <span class="frac"><span>memory bandwidth</span><span><var>W</var><sub>read</sub> + <var>c</var> &#183; <var>s</var><sub>kv</sub></span></span>
-  &#160;&#160;&#160; expected &#8776; &#951; &#215; that bound, &#951; &#8776; 0.6&#8211;0.8
-  <span class="where"><var>W</var><sub>read</sub> = weight bytes streamed per token (&#8776; model size; for MoE only the active experts, see <a href="07-mixture-of-experts.html">Chapter 7</a>); <var>c</var> = tokens already in the context; <var>s</var><sub>kv</sub> = KV-cache bytes per token (128&#160;KiB for Llama&#160;3.1&#160;8B in BF16); &#951; = achieved fraction of peak bandwidth (MBU).</span>
+  tokens per second ≤ <span class="frac"><span>memory bandwidth</span><span>bytes read per token</span></span>
+  <span class="where">With a short text, the bytes read per token are roughly the size of the weights.</span>
 </div>
 
-<p>It is an upper bound because it ignores everything except memory traffic. Real systems land at 60&#8211;80% of it. Let us check it against measurements. The llama.cpp project keeps public scoreboards that run the same model (Llama&#160;2&#160;7B) on many devices; that makes them a clean calibration set.</p>
+<p>In words: how often per second can the memory deliver everything one token needs?</p>
 
-<div class="table-wrap">
-<table class="data">
-  <tr><th>Device</th><th class="num">Bandwidth</th><th>Model, precision</th><th class="num">&#8776; bytes/token</th><th class="num">Bound</th><th class="num">Measured</th><th class="num">MBU</th></tr>
-  <tr><td>H100 SXM (vLLM / TRT-LLM)</td><td class="num">3.35 TB/s</td><td>Llama 3.1 8B, BF16</td><td class="num">15.0 GB</td><td class="num">223</td><td class="num">~152</td><td class="num">68%</td></tr>
-  <tr><td>RTX 4090</td><td class="num">1.01 TB/s</td><td>Llama 2 7B, Q4_0</td><td class="num">3.8 GB</td><td class="num">264</td><td class="num">189</td><td class="num">72%</td></tr>
-  <tr><td>RTX 5090</td><td class="num">1.79 TB/s</td><td>Llama 2 7B, Q4_0</td><td class="num">3.8 GB</td><td class="num">469</td><td class="num">300</td><td class="num">64%</td></tr>
-  <tr><td>H100 (llama.cpp)</td><td class="num">3.35 TB/s</td><td>Llama 2 7B, Q4_0</td><td class="num">3.8 GB</td><td class="num">876</td><td class="num">281</td><td class="num">32%</td></tr>
-  <tr><td>Apple M5 Max, 40-core GPU</td><td class="num">614 GB/s</td><td>Llama 2 7B, F16</td><td class="num">13.5 GB</td><td class="num">45.6</td><td class="num">37.1</td><td class="num">81%</td></tr>
-  <tr><td>Apple M5 Max, 40-core GPU</td><td class="num">614 GB/s</td><td>Llama 2 7B, Q4_0</td><td class="num">3.8 GB</td><td class="num">162</td><td class="num">120</td><td class="num">74%</td></tr>
-  <tr><td>Apple M5 Ultra, 80-core GPU</td><td class="num">1.2 TB/s</td><td>Llama 2 7B, F16</td><td class="num">13.5 GB</td><td class="num">89</td><td class="num">73.6</td><td class="num">83%</td></tr>
-  <tr><td>2 &#215; RTX 3090, layer split</td><td class="num">936 GB/s each</td><td>Llama 2 70B, Q4_0</td><td class="num">38.9 GB</td><td class="num">24.1</td><td class="num">21.2</td><td class="num">88%</td></tr>
-</table>
-</div>
-<p class="small muted">Decode tok/s at batch 1 and short context (llama.cpp <code>tg128</code>, its benchmark of generating 128 tokens, unless noted; sources in Further reading). Bytes per token &#8776; weight file size (Q4_0 Llama 2 7B: 3.56&#160;GiB; F16: 12.55&#160;GiB). &#8220;Bound&#8221; uses peak bandwidth. These are snapshots from community runs on different software versions; treat them as rough.</p>
-
-<p>The bound works well, with one pattern worth understanding: <b>small models on very fast GPUs</b> fall far short (the H100 at 32% with a 3.8&#160;GB model). Each token there takes about 3.6&#160;ms, split into hundreds of kernels that each move only a few megabytes. A 4,096&#215;4,096 matrix in 4-bit is 8.4&#160;MB and streams in 2.5&#160;&#181;s at full speed, which is the same order as a kernel's fixed startup and tail costs. Big models amortize those fixed costs; small ones cannot.</p>
-
-<h3>Worked examples</h3>
+<p><strong>Example.</strong> You want to run Llama 3.1 8B at home, on an RTX 4090. You use a version with about 4 bits per weight.</p>
 <ol>
-  <li><b>Llama&#160;3.1&#160;8B, BF16, H100:</b> 3.35&#160;TB/s &#247; 15.0&#160;GB = 223 tok/s bound; ~152 measured.</li>
-  <li><b>Llama&#160;3.1&#160;8B, 4-bit (Q4_K_M, about 4.9&#160;GB), RTX 4090:</b> 1.01&#160;TB/s &#247; 4.92&#160;GB = 205 tok/s bound; expect about 140 at 70%. The 4-bit file is 3.3&#215; smaller than BF16, so the decode bound is 3.3&#215; higher on the same card. Measured gains are somewhat lower, but this is the main reason people quantize for local use (<a href="13-quantization.html">Chapter 13</a> covers both).</li>
-  <li><b>Llama&#160;3.1&#160;70B across 2 GPUs.</b> In BF16 it streams 139&#160;GB per token (141&#160;GB minus the 2.1&#160;GB embedding table). Split with tensor parallelism over 2 H100s, each GPU streams half, 69.5&#160;GB, in parallel: 20.7&#160;ms, so about 48 tok/s bound, minus a little for communication (later section), about 33 tok/s at 70%. In FP8 the bound doubles to about 96. Split by layers instead (as llama.cpp does by default across consumer GPUs), the GPUs take turns, so their bandwidths do <i>not</i> add: the 2&#215;3090 row in the table gets 24 tok/s bound from one card's 936&#160;GB/s.</li>
-  <li><b>Apple M5 Max (614&#160;GB/s, up to 128&#160;GB):</b> Llama&#160;3.1&#160;8B in BF16 &#8594; 41 tok/s bound; 70B at Q4_K_M (42.5&#160;GB) &#8594; 14.4 bound, about 11 expected. The M5 Ultra (1.2&#160;TB/s, up to 512&#160;GB) doubles both, and can even hold 70B in BF16 (139&#160;GB &#8594; 8.6 tok/s bound).</li>
-  <li><b>Desktop CPU with dual-channel DDR5-6000</b> (2 channels &#215; 8&#160;B &#215; 6,000&#160;MT/s = 96&#160;GB/s theoretical, typically 70&#8211;80 measured): 8B Q4_K_M &#8594; 19.5 tok/s bound; 70B Q4_K_M &#8594; 2.3 tok/s bound. Usable for small models, painful for big ones.</li>
+  <li>The model file is 4.92 GB. That is roughly what each token must read.</li>
+  <li>The memory of an RTX 4090 delivers at most 1,010 GB per second.</li>
+  <li>1,010 ÷ 4.92 ≈ 205 tokens per second.</li>
 </ol>
 
-<p>Context length adds the second term. At 32K tokens of context, Llama&#160;3.1&#160;8B reads 32,768 &#215; 128&#160;KiB = 4.3&#160;GB of KV per token on top of the 15&#160;GB of weights, so the H100 bound drops from 223 to 173 tok/s. At 128K context the KV read (17.2&#160;GB) exceeds the weights. <a href="12-kv-cache.html">Chapter 12</a> charts this.</p>
+<p>This is an upper limit, because it ignores everything except memory. Real systems usually reach 60–80% of it. At 70%, you can expect about 140 tokens per second. This share is called the <strong>model bandwidth utilization</strong> (MBU), and formulas write it as η (“eta”).</p>
+
+<p>Three things follow from the formula:</p>
+<ul>
+  <li><strong>Fewer bytes mean more speed.</strong> The BF16 version of this model is 3.3 times larger, so its limit is about 3.3 times lower on the same card. This is the main reason why people use quantized models at home (<a href="13-quantization.html">Chapter 13</a>).</li>
+  <li><strong>Long texts slow decode down.</strong> Each step also reads the KV cache, which grows with every token. For the BF16 model on an H100, the limit falls from 223 to 173 tokens per second at 32K tokens of context.</li>
+  <li><strong>Mixture-of-experts (MoE) models write faster than their size suggests.</strong> Each token uses only a few of the experts, so count only the active ones (<a href="07-mixture-of-experts.html">Chapter 7</a>).</li>
+</ul>
+
+<p>Try other models and machines below. MFU is like η, but for compute: the share of the peak math speed you reach.</p>
 
 <div class="widget wide" id="ch11-spd">
   <div class="widget-title">Try it: decode and prefill speed estimator</div>
@@ -745,91 +850,129 @@
     <label>Output tokens <input type="number" id="ch11-spd-out" value="500" min="1" max="100000" style="width:90px"></label>
   </div>
   <div class="controls">
-    <label>Bandwidth efficiency &#951; <input type="range" id="ch11-spd-eta" min="30" max="95" step="5" value="70"> <span class="readout" id="ch11-spd-eta-o"></span></label>
+    <label>Bandwidth efficiency η <input type="range" id="ch11-spd-eta" min="30" max="95" step="5" value="70"> <span class="readout" id="ch11-spd-eta-o"></span></label>
     <label>Prefill MFU <input type="range" id="ch11-spd-mfu" min="10" max="80" step="5" value="50"> <span class="readout" id="ch11-spd-mfu-o"></span></label>
   </div>
   <div class="out" id="ch11-spd-res"></div>
   <div id="ch11-spd-bars"></div>
-  <p class="small muted" style="margin:10px 0 0">Assumptions: dense model; bytes per token = weights (minus the embedding table for presets) + KV of the context; KV in BF16; tensor parallel splits weights and KV evenly and adds 2 all-reduces per layer at ~8&#160;&#181;s each; prefill time = max(compute time, one weight read); FP8 math only on GPUs with FP8 tensor cores. Apple and CPU compute figures are rough estimates.</p>
+  <p class="small muted" style="margin:10px 0 0">Assumes a dense model, with KV in BF16. Bytes per token are the weights plus the KV cache, without the embedding table for the listed models. Several GPUs split weights and KV evenly. They also exchange results twice per layer, at ~8 µs each (the all-reduces in “One model, many GPUs” below). Prefill time is the compute time or one read of the weights, whichever is longer. FP8 math is used only on GPUs that support it. Compute figures for Apple chips and CPUs are rough estimates.</p>
 </div>
-</section>
 
-<section>
-<h2>Batching: one weight read, many tokens</h2>
-
-<p><b>The problem.</b> At batch 1 an H100 does useful math less than 1% of the time. Serving one user per GPU would be absurdly expensive. <b>The idea:</b> run the decode steps of many independent requests together. They all need the same weights, so one stream of 15&#160;GB serves every sequence in the batch (Figure 11.2, step 6). It is the same trick as a database answering many queries with one shared scan.</p>
-
-<p>A simple model of one decode step with <var>B</var> sequences, each holding <var>c</var> tokens of context:</p>
-
+<details class="deep-dive"><summary>Go deeper: the formula with the KV cache included</summary>
 <div class="formula">
-  <var>T</var>(<var>B</var>) &#8776; max( <span class="frac"><span><var>W</var><sub>read</sub> + <var>B</var>&#183;<var>c</var>&#183;<var>s</var><sub>kv</sub></span><span>&#951;&#183;BW</span></span> , <span class="frac"><span><var>B</var>&#183;(2<var>N</var> + 4<var>L</var><var>d</var><var>c</var>)</span><span>MFU&#183;<var>P</var></span></span> ) + <var>t</var><sub>fixed</sub>
-  <span class="where">Per-user speed = 1/<var>T</var>(<var>B</var>). Aggregate throughput = <var>B</var>/<var>T</var>(<var>B</var>). <var>P</var> = peak FLOP/s; <var>t</var><sub>fixed</sub> = launch and scheduling overhead per step.</span>
+  tokens/s ≤ <span class="frac"><span>memory bandwidth</span><span><var>W</var><sub>read</sub> + <var>c</var> · <var>s</var><sub>kv</sub></span></span>
+  &nbsp;&nbsp;&nbsp; expected ≈ η × that limit, η ≈ 0.6–0.8
+  <span class="where"><var>W</var><sub>read</sub>: weight bytes read per token. <var>c</var>: tokens already in the context. <var>s</var><sub>kv</sub>: KV bytes per token (128 KiB for Llama 3.1 8B in BF16). η: the share of the peak bandwidth you reach (MBU).</span>
 </div>
+<p>At 32K tokens of context, Llama 3.1 8B reads 32,768 × 128 KiB = 4.3 GB of KV per token. That comes on top of 15 GB of weights, so the H100 limit falls from 223 to 173. At 128K tokens, the KV part is 17.2 GB, which is more than the weights. <a href="12-kv-cache.html">Chapter 12</a> shows this as a chart.</p>
+</details>
 
-<p>Plug in Llama&#160;3.1&#160;8B on an H100 with <var>c</var>&#160;=&#160;1,024, &#951;&#160;=&#160;0.75, MFU&#160;=&#160;0.6 and <var>t</var><sub>fixed</sub>&#160;=&#160;0.4&#160;ms (illustrative but calibrated: it gives about 156 tok/s at batch 1, close to the measured 152). Batch 64 then gives about 6,500 tok/s in total and about 102 tok/s per user. Batch 256 gives about 12,800 tok/s in total, but each user sees about 50 tok/s. Throughput rose about 80-fold; each user's speed fell about 3-fold. A public benchmark of exactly this setup reports 13,771 tok/s at concurrency 128 with vLLM, the same order (its requests had shorter contexts, which the model reproduces: with <var>c</var>&#160;=&#160;512 it predicts about 13,000).</p>
+<details class="deep-dive"><summary>Go deeper: the formula against real measurements</summary>
+<p>The llama.cpp project keeps public scoreboards. They run the same model, Llama 2 7B, on many devices. That makes them a good test:</p>
+<div class="table-wrap">
+<table class="data">
+  <tr><th>Device</th><th class="num">Bandwidth</th><th>Model, precision</th><th class="num">≈ bytes/token</th><th class="num">Limit</th><th class="num">Measured</th><th class="num">MBU</th></tr>
+  <tr><td>H100 SXM (vLLM / TRT-LLM)</td><td class="num">3.35 TB/s</td><td>Llama 3.1 8B, BF16</td><td class="num">15.0 GB</td><td class="num">223</td><td class="num">~152</td><td class="num">68%</td></tr>
+  <tr><td>RTX 4090</td><td class="num">1.01 TB/s</td><td>Llama 2 7B, Q4_0</td><td class="num">3.8 GB</td><td class="num">264</td><td class="num">189</td><td class="num">72%</td></tr>
+  <tr><td>RTX 5090</td><td class="num">1.79 TB/s</td><td>Llama 2 7B, Q4_0</td><td class="num">3.8 GB</td><td class="num">469</td><td class="num">300</td><td class="num">64%</td></tr>
+  <tr><td>H100 (llama.cpp)</td><td class="num">3.35 TB/s</td><td>Llama 2 7B, Q4_0</td><td class="num">3.8 GB</td><td class="num">876</td><td class="num">281</td><td class="num">32%</td></tr>
+  <tr><td>Apple M5 Max, 40-core GPU</td><td class="num">614 GB/s</td><td>Llama 2 7B, F16</td><td class="num">13.5 GB</td><td class="num">45.6</td><td class="num">37.1</td><td class="num">81%</td></tr>
+  <tr><td>Apple M5 Max, 40-core GPU</td><td class="num">614 GB/s</td><td>Llama 2 7B, Q4_0</td><td class="num">3.8 GB</td><td class="num">162</td><td class="num">120</td><td class="num">74%</td></tr>
+  <tr><td>Apple M5 Ultra, 80-core GPU</td><td class="num">1.2 TB/s</td><td>Llama 2 7B, F16</td><td class="num">13.5 GB</td><td class="num">89</td><td class="num">73.6</td><td class="num">83%</td></tr>
+  <tr><td>2 × RTX 3090, layer split</td><td class="num">936 GB/s each</td><td>Llama 2 70B, Q4_0</td><td class="num">38.9 GB</td><td class="num">24.1</td><td class="num">21.2</td><td class="num">88%</td></tr>
+</table>
+</div>
+<p class="small muted">Decode in tokens per second, one sequence, short context. Unless noted, this is llama.cpp’s <code>tg128</code> benchmark, which generates 128 tokens (sources in Further reading). Bytes per token ≈ size of the weight file. For Llama 2 7B that is 3.56 GiB in Q4_0 and 12.55 GiB in F16. The limit uses the peak bandwidth. These are community runs on different software versions, so treat them as rough.</p>
+<p>The formula works well, with one clear exception. <b>Small models on very fast GPUs</b> fall far short: the H100 reaches only 32% with a 3.8 GB model.</p>
+<p>Each token there takes about 3.6 ms, split into hundreds of kernels that move only a few megabytes each. A 4,096 × 4,096 matrix in 4-bit is 8.4 MB. At full speed it loads in 2.5 µs, and the fixed cost of starting and ending a kernel is of a similar size. In a big model, these fixed costs are small next to the reading time. In a small model, they are not.</p>
+</details>
 
-<figure class="wide">
-<svg id="ch11-batch" viewBox="0 0 1000 500" role="img" aria-label="Throughput versus per-user speed as batch size grows from 1 to 512 for Llama 3.1 8B on an H100: aggregate throughput rises steeply while per-user speed falls; batch 512 does not fit in memory."></svg>
-<figcaption><span class="fig-label">Figure 11.6</span> — The batching trade-off for Llama&#160;3.1&#160;8B (BF16) on one H100, from the step-time model above (1,024 tokens of context per sequence). Each point is a batch size. Moving up the curve buys aggregate throughput (cheaper tokens) with per-user speed (slower streams). The hollow point does not fit: its KV cache plus the weights exceed the 80&#160;GB card. Illustrative model, not a measurement.</figcaption>
-</figure>
-
-<p>Three things limit how far up the curve a server can go:</p>
+<details class="deep-dive"><summary>Go deeper: more worked examples</summary>
 <ul>
-  <li><b>Memory for the KV cache.</b> Every sequence in the batch keeps its whole KV cache resident. With 55&#160;GiB free after the weights, Llama&#160;3.1&#160;8B fits about 450K tokens of cache: 442 sequences of 1,024 tokens, but only 55 sequences of 8,192 tokens. This, more than compute, usually caps the batch (<a href="12-kv-cache.html">Chapter 12</a>).</li>
-  <li><b>Latency targets.</b> Each added sequence slows every other one a little. The operator picks the largest batch that still meets the TPOT objective; that is the goodput-maximizing point.</li>
-  <li><b>Arrival patterns.</b> Requests start and finish at different times. Keeping the batch full requires swapping sequences in and out at every step, which is <i>continuous batching</i> (<a href="15-serving.html">Chapter 15</a>).</li>
+  <li><b>Llama 3.1 8B in BF16 on an H100.</b> 3.35 TB/s ÷ 15.0 GB = 223 tokens/s. Measured: ~152.</li>
+  <li><b>The 4-bit example from above.</b> The format is Q4_K_M, about 4.9 GB. Compared with BF16, the measured gain is somewhat lower than the 3.3× of the formula.</li>
+  <li><b>Llama 3.1 70B in BF16 on two H100s.</b> Each token reads 139 GB: 141 GB minus the 2.1 GB embedding table.
+    <ul>
+      <li>If both GPUs work at the same time (tensor parallelism, explained later), each reads 69.5 GB in 20.7 ms. The limit is about 48 tokens/s, minus a little for communication. At 70% that is about 33.</li>
+      <li>In FP8, the limit doubles to about 96.</li>
+      <li>If you split by layers instead, the GPUs take turns and their bandwidths do <em>not</em> add. llama.cpp does this by default on home GPUs. So the 2 × RTX 3090 row in the table above has a limit of 24, from the 936 GB/s of one card.</li>
+    </ul>
+  </li>
+  <li><b>Apple M5 Max (614 GB/s, up to 128 GB).</b> The 8B model in BF16 has a limit of 41 tokens/s. The 70B model in Q4_K_M (42.5 GB) has a limit of 14.4, so expect about 11.</li>
+  <li><b>Apple M5 Ultra (1.2 TB/s, up to 512 GB).</b> It doubles both. It can even hold the 70B model in BF16: 139 GB gives a limit of 8.6 tokens/s.</li>
+  <li><b>Desktop CPU with two channels of DDR5-6000 memory.</b> In theory, 2 channels × 8 B × 6,000 MT/s = 96 GB/s. Measured values are typically 70–80. The limit is 19.5 tokens/s for the 8B model in Q4_K_M, and 2.3 for the 70B model. That is usable for small models and painful for big ones.</li>
 </ul>
-
-<aside class="callout key"><div class="callout-title">Key takeaway</div>
-<p>In decode, the weight read is a fixed cost per step and the batch shares it. Batching turns idle tensor cores into throughput at the price of per-user speed, until memory for KV caches or the latency target says stop. This one trade-off sets the economics of every LLM service.</p>
-</aside>
+</details>
 </section>
 
 <section>
-<h2>The VRAM budget</h2>
+<h2 id="batching-one-weight-read-many-tokens">Batching: one weight read, many tokens</h2>
 
-<p><b>The problem.</b> &#8220;Will it fit?&#8221; is the first question for any deployment, and &#8220;model size &#8804; GPU memory&#8221; is the wrong test. Five things share the card:</p>
+<p>With a single user, an H100 does useful math less than 1% of the time. Serving one user per GPU would be far too expensive.</p>
 
-<ol>
-  <li><b>Weights</b>: <var>N</var> &#215; bits/8. Llama&#160;3.1&#160;8B in BF16: 16.06&#160;GB = 14.96&#160;GiB. Fixed.</li>
-  <li><b>KV cache</b>: <var>B</var> &#215; <var>c</var> &#215; <var>s</var><sub>kv</sub>, with <var>s</var><sub>kv</sub> = 2&#183;<var>L</var>&#183;<var>h</var><sub>kv</sub>&#183;<var>d</var><sub>h</sub>&#183;bytes. Grows with every sequence and every token. Usually the largest variable term.</li>
-  <li><b>Activations and workspace</b>: scratch for the current step. It scales with the number of tokens processed in one step (the prefill chunk), not with the total context, because modern attention kernels never materialize the <var>n</var>&#160;&#215;&#160;<var>n</var> score matrix (<a href="15-serving.html">Chapter 15</a>). For Llama&#160;3.1&#160;8B a step of 8,192 tokens peaks around 1&#8211;2&#160;GiB: the gate and up projections alone produce 8,192 &#215; 28,672 BF16 values (470&#160;MB). Add a logits buffer of <var>B</var>&#160;&#215;&#160;128,256 FP32 values for the sampled rows.</li>
-  <li><b>Runtime overhead</b> outside the tensor allocator: the CUDA context (a few hundred MiB for the driver state and loaded kernel images), library workspaces (cuBLAS, attention backends), NCCL buffers when several GPUs talk (NCCL is NVIDIA's GPU-to-GPU communication library), and memory pools for captured CUDA graphs. Typically 0.5&#8211;2&#160;GiB per GPU.</li>
-  <li><b>Fragmentation and headroom</b>: allocator slack, alignment, and a safety margin so a rare large step does not crash the server.</li>
-</ol>
+<p>The fix is <strong>batching</strong>: run the decode steps of many independent requests together. They all need the same weights, so one read of 15 GB serves the whole batch. It is like reading our book aloud once to many listeners.</p>
 
-<h3>How vLLM sizes it</h3>
+<p>Batching is a trade. The server as a whole writes many more tokens per second. But each step now has to read the KV cache of every user, so each single user waits longer per token.</p>
 
-<p>vLLM does not guess these numbers; it measures them at startup, then hands everything left over to the KV cache:</p>
-<ol>
-  <li>Record free memory, load the weights.</li>
-  <li>Run a dummy forward pass with the largest number of tokens a step may contain, and record PyTorch's peak allocation: that is the activation reserve.</li>
-  <li>Record how much memory appeared outside PyTorch (NCCL, CUDA context, attention-backend buffers).</li>
-  <li>KV budget = <code>gpu_memory_utilization</code> &#215; total memory &#8722; (weights + peak activations + non-PyTorch memory).</li>
-  <li>Cut the budget into fixed-size KV blocks and allocate them all immediately. The log reports how many tokens of KV fit and the maximum concurrency at the configured context length.</li>
-</ol>
-<p><code>gpu_memory_utilization</code> is the fraction of the whole GPU this instance may use: 0.92 by default in current releases (older releases used 0.9). Two consequences surprise people. First, <code>nvidia-smi</code> shows the GPU about 92% full right after startup with zero requests; that is the pre-allocated KV pool, not a leak. Second, the setting is per instance, so two vLLM processes on one GPU must split it (for example 0.45 each). Engines that allocate lazily (llama.cpp allocates the KV cache for the configured <code>-c</code> context at load time; Hugging Face transformers grows it on demand) show different numbers for the same model.</p>
-
-<h3>Worked budgets</h3>
+<p>Here is a simple model of Llama 3.1 8B on one H100, with 1,024 tokens of context per user. The numbers are illustrative. They are tuned to come close to the measured 152 at batch 1.</p>
 
 <div class="table-wrap">
 <table class="data">
-  <tr><th>Item</th><th class="num">8B BF16 on H100 (vLLM)</th><th class="num">8B Q4_K_M on RTX 4090 (llama.cpp, 32K ctx)</th><th class="num">70B BF16, TP=2, per H100</th></tr>
-  <tr><td>Total memory (as the driver reports it)</td><td class="num">79.65 GiB</td><td class="num">&#8776; 24.0 GiB</td><td class="num">79.65 GiB</td></tr>
-  <tr><td>Usable (0.92 for vLLM)</td><td class="num">73.28 GiB</td><td class="num">&#8776; 24.0 GiB</td><td class="num">73.28 GiB</td></tr>
-  <tr><td>Weights</td><td class="num">14.96</td><td class="num">4.58</td><td class="num">65.71</td></tr>
-  <tr><td>Activations / compute buffers (&#8776;)</td><td class="num">1.5</td><td class="num">0.5</td><td class="num">1.5</td></tr>
-  <tr><td>CUDA context, libraries, graphs, NCCL (&#8776;)</td><td class="num">1.5</td><td class="num">0.4</td><td class="num">1.5</td></tr>
-  <tr><td>Desktop / display (&#8776;)</td><td class="num">&#8212;</td><td class="num">0.8</td><td class="num">&#8212;</td></tr>
-  <tr><td><b>KV cache</b></td><td class="num"><b>55.3 GiB</b></td><td class="num"><b>4.0 GiB</b> (32,768 &#215; 128 KiB)</td><td class="num"><b>4.6 GiB</b></td></tr>
-  <tr><td>KV per token on this GPU</td><td class="num">128 KiB</td><td class="num">128 KiB</td><td class="num">160 KiB (half the heads)</td></tr>
-  <tr><td>Tokens of KV that fit</td><td class="num">&#8776; 453,000</td><td class="num">32,768 (13.7 GiB still free)</td><td class="num">&#8776; 30,000</td></tr>
-  <tr><td>Concurrency at 8K context</td><td class="num">55 sequences</td><td class="num">&#8212;</td><td class="num">3 sequences</td></tr>
+  <tr><th class="num">Batch size</th><th class="num">All users together</th><th class="num">Each user</th></tr>
+  <tr><td class="num">1</td><td class="num">about 156 tokens/s</td><td class="num">about 156 tokens/s</td></tr>
+  <tr><td class="num">64</td><td class="num">about 6,500 tokens/s</td><td class="num">about 102 tokens/s</td></tr>
+  <tr><td class="num">256</td><td class="num">about 12,800 tokens/s</td><td class="num">about 50 tokens/s</td></tr>
 </table>
 </div>
-<p class="small muted">GiB = 2<sup>30</sup> bytes. The H100's &#8220;80 GB&#8221; is reported as 81,559&#160;MiB. Activation and runtime figures are illustrative; engines print the real ones at startup.</p>
 
-<p>The third column is the instructive one. Llama&#160;3.1&#160;70B in BF16 technically &#8220;fits&#8221; on two H100s, but leaves room for only about 30,000 tokens of KV cache in total, a handful of concurrent users. In FP8 the same two GPUs hold 32.9&#160;GiB of weights each and about 245,000 tokens of KV. That is why 70B-class models are served in FP8 or on four or more GPUs.</p>
+<p>From batch 1 to 256, the total rises about 80-fold. The speed for each user falls only about 3-fold. This trade-off shapes the cost of every LLM service.</p>
+
+<figure class="wide">
+<svg id="ch11-batch" viewBox="0 0 1000 500" role="img" aria-label="Throughput versus per-user speed as batch size grows from 1 to 512 for Llama 3.1 8B on an H100: aggregate throughput rises steeply while per-user speed falls; batch 512 does not fit in memory."></svg>
+<figcaption><span class="fig-label">Figure 11.6</span> — The batching trade-off for Llama 3.1 8B (BF16) on one H100. Each point is a batch size. Moving up gives more tokens in total, but each user gets a slower stream. The hollow point does not fit in 80 GB. This comes from the simple model above, not from a measurement.</figcaption>
+</figure>
+
+<p>So why not make the batch larger and larger? Three things stop you:</p>
+<ul>
+  <li><strong>Memory.</strong> Every sequence keeps its whole KV cache in GPU memory. After loading this model, an H100 has room for about 450K cached tokens. That is 442 sequences of 1,024 tokens, but only 55 sequences of 8,192 tokens. This is usually the first limit you hit (<a href="12-kv-cache.html">Chapter 12</a>).</li>
+  <li><strong>Speed goals.</strong> Each added sequence slows the others down a little. The operator picks the largest batch that is still fast enough. That point gives the best goodput.</li>
+  <li><strong>Timing.</strong> Requests start and end at different moments. To keep the batch full, servers swap sequences in and out at every step. This is called <strong>continuous batching</strong> (<a href="15-serving.html">Chapter 15</a>).</li>
+</ul>
+
+<details class="deep-dive"><summary>Go deeper: a formula for the step time</summary>
+<p>Take <var>B</var> sequences with <var>c</var> tokens of context each. A step takes as long as the slower of two jobs, reading or math, plus a fixed cost:</p>
+<div class="formula">
+  <var>T</var>(<var>B</var>) ≈ max( <span class="frac"><span><var>W</var><sub>read</sub> + <var>B</var>·<var>c</var>·<var>s</var><sub>kv</sub></span><span>η·BW</span></span> , <span class="frac"><span><var>B</var>·(2<var>N</var> + 4<var>L</var><var>d</var><var>c</var>)</span><span>MFU·<var>P</var></span></span> ) + <var>t</var><sub>fixed</sub>
+  <span class="where"><var>W</var><sub>read</sub>, <var>s</var><sub>kv</sub> and η: as in the decode speed formula. <var>N</var>: parameters. <var>L</var>: layers. <var>d</var>: numbers per token vector. BW: peak bandwidth. <var>P</var>: peak FLOP/s. <var>t</var><sub>fixed</sub>: time for starting and scheduling each step. Speed per user = 1/<var>T</var>(<var>B</var>). Total throughput = <var>B</var>/<var>T</var>(<var>B</var>).</span>
+</div>
+<p>The table and Figure 11.6 use <var>c</var> = 1,024, η = 0.75, MFU = 0.6 and <var>t</var><sub>fixed</sub> = 0.4 ms.</p>
+<p>A public benchmark of this setup reports 13,771 tokens/s with 128 requests at a time in vLLM. Its requests had shorter contexts. With <var>c</var> = 512, the formula predicts about 13,000, which is close.</p>
+</details>
+</section>
+
+<section>
+<h2 id="the-vram-budget">The VRAM budget</h2>
+
+<p>“Will it fit?” is the first question for every model you want to run. The main memory of a GPU is called <strong>VRAM</strong>. On an H100, that is the HBM from above. Comparing only the model size with the VRAM is not enough, because five things share that memory:</p>
+
+<ol>
+  <li><strong>Weights.</strong> Multiply the number of parameters by the bytes per parameter. Llama 3.1 8B in BF16 takes 16.06 GB. This part never changes.</li>
+  <li><strong>KV cache.</strong> It grows with every user and every token. For this model, 8,192 tokens take 1 GiB (1 GiB is about 1.07 GB). It is usually the largest of the parts that change.</li>
+  <li><strong>Activations.</strong> The scratch space for the current step can take around 1–2 GiB.</li>
+  <li><strong>Runtime overhead.</strong> The GPU software needs memory for itself, typically 0.5–2 GiB per GPU.</li>
+  <li><strong>Headroom.</strong> You keep a small reserve, so that a rare large step does not crash the server.</li>
+</ol>
+
+<p>For one user, a quick estimate is weights + KV cache + about 2 GB. Take the 8B model in BF16 with 8K tokens of context. That is about 16 + 1 + 2 = 19 GB, so it fits on a 24 GB card.</p>
+
+<p>On a server, whatever is left over becomes KV cache. That decides how many users you can serve. Compare two cases on 80 GB H100 cards:</p>
+
+<ul>
+  <li><strong>The 8B model on one card.</strong> The weights take 15 GiB, which is the same as 16 GB. After overhead and headroom, about 55 GiB are left for the KV cache. That is enough for 55 users with 8K tokens each.</li>
+  <li><strong>The 70B model in BF16 on two cards.</strong> The weights take almost 66 GiB on each card, and only 4.6 GiB are left. That is enough for 3 such users.</li>
+</ul>
+
+<p>So the 70B model “fits” on two cards, but it can serve only a handful of users there. Models of that size are therefore served in FP8 (1 byte per weight), or on four or more GPUs.</p>
 
 <figure class="wide">
 <svg viewBox="0 0 1000 420" role="img" aria-label="Stacked bars of GPU memory for three configurations: 8B BF16 on an H100 is dominated by KV cache, 8B 4-bit on an RTX 4090 has much free space, and 70B BF16 split over two H100s leaves almost no room for KV cache.">
@@ -890,7 +1033,7 @@
     <text x="160" y="404">0</text><text x="360" y="404">20</text><text x="560" y="404">40</text><text x="760" y="404">60</text><text x="956" y="404">79.65 GiB</text>
   </g>
 </svg>
-<figcaption><span class="fig-label">Figure 11.7</span> — Three memory budgets drawn to the same scale (GiB). On a big GPU with a small model, almost all memory becomes KV cache, i.e. concurrency. A model that barely fits leaves no room for users. Activation and runtime figures are approximate.</figcaption>
+<figcaption><span class="fig-label">Figure 11.7</span> — Three memory budgets at the same scale, in GiB. A small model on a big GPU leaves most of the memory for the KV cache, so many users fit. A model that barely fits leaves no room for users. Activation and runtime figures are approximate.</figcaption>
 </figure>
 
 <div class="widget wide" id="ch11-vram">
@@ -898,7 +1041,7 @@
   <div class="controls">
     <label>Model <select id="ch11-vr-model"></select></label>
     <label>Weights <select id="ch11-vr-prec"></select></label>
-    <label>KV dtype <select id="ch11-vr-kvd"><option value="2">BF16 / FP16 (2 B)</option><option value="1">FP8 (1 B)</option><option value="1.0625">Q8_0 (&#8776;1.06 B)</option><option value="0.5625">Q4_0 (&#8776;0.56 B)</option></select></label>
+    <label>KV number format <select id="ch11-vr-kvd"><option value="2">BF16 / FP16 (2 B)</option><option value="1">FP8 (1 B)</option><option value="1.0625">Q8_0 (&#8776;1.06 B)</option><option value="0.5625">Q4_0 (&#8776;0.56 B)</option></select></label>
     <label>Hardware <select id="ch11-vr-hw"></select></label>
   </div>
   <div class="controls" id="ch11-vr-custom">
@@ -910,93 +1053,188 @@
   </div>
   <div class="controls">
     <label>Context per sequence <input type="range" id="ch11-vr-ctx" min="1" max="17" step="1" value="7"> <span class="readout" id="ch11-vr-ctx-o"></span></label>
-    <label>Concurrent sequences <input type="range" id="ch11-vr-b" min="0" max="9" step="1" value="0"> <span class="readout" id="ch11-vr-b-o"></span></label>
+    <label>Sequences at once <input type="range" id="ch11-vr-b" min="0" max="9" step="1" value="0"> <span class="readout" id="ch11-vr-b-o"></span></label>
     <label>Usable fraction <input type="range" id="ch11-vr-u" min="50" max="98" step="1" value="92"> <span class="readout" id="ch11-vr-u-o"></span></label>
   </div>
   <div id="ch11-vr-bar"></div>
   <div class="out" id="ch11-vr-res"></div>
-  <p class="small muted" style="margin:10px 0 0">Per GPU. Activations &#8776; 8,192-token step &#215; (2&#183;<var>d</var><sub>ff</sub> + 4&#183;<var>d</var>) &#215; 2&#160;B + logits (sequences &#215; vocab &#215; 4&#160;B); runtime &#8776; 1&#160;GiB (+0.5&#160;GiB with several GPUs). Tensor parallelism splits weights evenly and KV by KV heads. Apple: macOS lets the GPU use only part of unified memory by default, so picking a Mac sets the usable fraction to 0.75.</p>
+  <p class="small muted" style="margin:10px 0 0">All numbers are per GPU. Activations ≈ 8,192-token step × (2·<var>d</var><sub>ff</sub> + 4·<var>d</var>) × 2 B, plus the scores (sequences × vocabulary × 4 B). Runtime ≈ 1 GiB, and 0.5 GiB more with several GPUs. Several GPUs split the weights evenly and the KV cache by heads. On a Mac, the GPU may use only part of the memory by default, so the tool sets the usable fraction to 0.75.</p>
 </div>
+
+<details class="deep-dive"><summary>Go deeper: what is inside each part</summary>
+<ul>
+  <li><b>Weights</b> = <var>N</var> × bits/8. For Llama 3.1 8B in BF16, 16.06 GB is 14.96 GiB.</li>
+  <li><b>KV cache</b> = <var>B</var> × <var>c</var> × <var>s</var><sub>kv</sub>. That is sequences × context × KV bytes per token, with <var>s</var><sub>kv</sub> = 2·<var>L</var>·<var>h</var><sub>kv</sub>·<var>d</var><sub>h</sub>·bytes. The 2 stands for K and V. The rest are the layers, the KV heads, the head size and the bytes per number.</li>
+  <li><b>Activations</b> depend on how many tokens one step handles (the prefill chunk). The total context does not matter, because modern attention kernels never store the full <var>n</var> × <var>n</var> score table (<a href="15-serving.html">Chapter 15</a>). For Llama 3.1 8B, a step of 8,192 tokens peaks around 1–2 GiB. The gate and up projections alone produce 8,192 × 28,672 BF16 values, which is 470 MB. The scores of the sampled rows add <var>B</var> × 128,256 FP32 values.</li>
+  <li><b>Runtime overhead</b> sits outside the memory pool of the deep learning library:
+    <ul>
+      <li>The CUDA context takes a few hundred MiB, for the driver and the loaded kernels.</li>
+      <li>Libraries such as cuBLAS and the attention code need workspaces.</li>
+      <li>NCCL, NVIDIA’s library for GPU-to-GPU communication, needs buffers.</li>
+      <li>Recorded CUDA graphs have their own memory pools.</li>
+    </ul>
+  </li>
+  <li><b>Headroom</b> also covers <em>fragmentation</em>: small unused holes between blocks of memory, and space lost to alignment.</li>
+</ul>
+</details>
+
+<details class="deep-dive"><summary>Go deeper: how vLLM divides the memory</summary>
+<p>vLLM is an engine for serving models (<a href="15-serving.html">Chapter 15</a>). It does not guess these numbers. It measures them at startup and gives everything left over to the KV cache:</p>
+<ol>
+  <li>Note the free memory, then load the weights.</li>
+  <li>Run a test forward pass with the largest number of tokens a step may contain. The peak memory that PyTorch used is the reserve for activations.</li>
+  <li>Measure how much memory is in use outside PyTorch (NCCL, CUDA context, attention buffers).</li>
+  <li>Compute the KV budget: <code>gpu_memory_utilization</code> × total memory − (weights + peak activations + memory outside PyTorch).</li>
+  <li>Cut this budget into blocks of a fixed size and reserve them all at once. The log shows how many KV tokens fit, and how many sequences can run at the chosen context length.</li>
+</ol>
+<p><code>gpu_memory_utilization</code> is the share of the whole GPU that this instance may use. The default is 0.92 in current releases and was 0.9 in older ones. Two results surprise people:</p>
+<ul>
+  <li><code>nvidia-smi</code> shows the GPU about 92% full right after startup, with no requests at all. This is the reserved KV memory, not a leak.</li>
+  <li>The setting counts per instance. Two vLLM processes on one GPU must share it, for example with 0.45 each.</li>
+</ul>
+<p>Other engines reserve memory differently, so they show other numbers for the same model. llama.cpp reserves the KV cache for the chosen context (<code>-c</code>) when it loads. Hugging Face transformers grows the cache when it needs to.</p>
+</details>
+
+<details class="deep-dive"><summary>Go deeper: three budgets, item by item</summary>
+<div class="table-wrap">
+<table class="data">
+  <tr><th>Item</th><th class="num">8B BF16 on H100 (vLLM)</th><th class="num">8B Q4_K_M on RTX 4090 (llama.cpp, 32K context)</th><th class="num">70B BF16 on two H100s, per GPU</th></tr>
+  <tr><td>Total memory (as the driver reports it)</td><td class="num">79.65 GiB</td><td class="num">≈ 24.0 GiB</td><td class="num">79.65 GiB</td></tr>
+  <tr><td>Usable (0.92 for vLLM)</td><td class="num">73.28 GiB</td><td class="num">≈ 24.0 GiB</td><td class="num">73.28 GiB</td></tr>
+  <tr><td>Weights</td><td class="num">14.96</td><td class="num">4.58</td><td class="num">65.71</td></tr>
+  <tr><td>Activations / compute buffers (≈)</td><td class="num">1.5</td><td class="num">0.5</td><td class="num">1.5</td></tr>
+  <tr><td>CUDA context, libraries, graphs, NCCL (≈)</td><td class="num">1.5</td><td class="num">0.4</td><td class="num">1.5</td></tr>
+  <tr><td>Desktop / display (≈)</td><td class="num">none</td><td class="num">0.8</td><td class="num">none</td></tr>
+  <tr><td><b>KV cache</b></td><td class="num"><b>55.3 GiB</b></td><td class="num"><b>4.0 GiB</b> (32,768 × 128 KiB)</td><td class="num"><b>4.6 GiB</b></td></tr>
+  <tr><td>KV per token on this GPU</td><td class="num">128 KiB</td><td class="num">128 KiB</td><td class="num">160 KiB (half the heads)</td></tr>
+  <tr><td>Tokens of KV that fit</td><td class="num">≈ 453,000</td><td class="num">32,768 (13.7 GiB still free)</td><td class="num">≈ 30,000</td></tr>
+  <tr><td>Sequences at 8K context</td><td class="num">55</td><td class="num">not computed</td><td class="num">3</td></tr>
+</table>
+</div>
+<p class="small muted">GiB = 2<sup>30</sup> bytes. The driver reports the “80 GB” of an H100 as 81,559 MiB. Activation and runtime figures are illustrative. Engines print the real ones at startup.</p>
+<p>In FP8, the 70B model needs only 32.9 GiB on each of the two GPUs. That leaves room for about 245,000 tokens of KV instead of 30,000.</p>
+</details>
 </section>
 
 <section>
-<h2>When the model does not fit: VRAM, RAM and disk</h2>
+<h2 id="when-the-model-does-not-fit-vram-ram-and-disk">When the model does not fit: VRAM, RAM and disk</h2>
 
-<p><b>The problem.</b> Llama&#160;3.1&#160;70B at 4 bits (Q4_K_M) is 42.5&#160;GB. An RTX 4090 has 24&#160;GB. Something has to give. The decode-speed formula tells you what the options cost, because every byte of weights must reach a compute unit once per token, from wherever it lives. Each memory tier has a bandwidth, and the time to stream 42.5&#160;GB from it is the minimum time per token if the weights live there:</p>
+<p>Llama 3.1 70B at 4 bits is 42.5 GB. An RTX 4090 has 24 GB. Can you still run the model? Yes, but it may be very slow. Every byte of the weights must reach a math unit once per token, from wherever it is stored. So the question is: how fast is the memory that holds the weights?</p>
 
 <figure class="wide">
 <svg id="ch11-tiers" viewBox="0 0 1000 480" role="img" aria-label="Memory tiers on a log scale of bandwidth, from 8 TB/s HBM down to 7 GB/s NVMe, with the time to stream a 42.5 GB model once from each: 5 ms on B200 up to 6 seconds from an SSD."></svg>
-<figcaption><span class="fig-label">Figure 11.8</span> — &#8220;Does it fit, and how fast?&#8221; Bandwidth of each tier (log scale) and the resulting minimum time per token for a 42.5&#160;GB model (Llama&#160;3.1&#160;70B, Q4_K_M) streamed from that tier, at peak bandwidth. Struck-through rows cannot hold the model on one device. Falling from GPU-class memory to system RAM or disk costs one to three orders of magnitude.</figcaption>
+<figcaption><span class="fig-label">Figure 11.8</span> — The speed of each kind of memory (log scale), and the shortest time per token for a 42.5 GB model stored there. Struck-through rows cannot hold the model on one device. Moving from GPU memory to normal RAM or to a disk makes it roughly 10 to 1,000 times slower.</figcaption>
 </figure>
 
-<p>The options, in the order you should consider them:</p>
+<p>Consider these options, in this order:</p>
 <ol>
-  <li><b>Make the model smaller</b>: a lower-bit quantization or a smaller model (<a href="13-quantization.html">Chapter 13</a>).</li>
-  <li><b>Get more fast memory</b>: a bigger GPU, more GPUs (later section), or a machine with large unified memory.</li>
-  <li><b>Split the model between GPU and CPU</b> and accept the speed of the slow part.</li>
-  <li>For MoE models, <b>split by access pattern</b>: always-used weights on the GPU, rarely-used experts in system RAM (<a href="07-mixture-of-experts.html">Chapter 7</a>).</li>
+  <li><strong>Make the model smaller.</strong> Use fewer bits per weight, or a smaller model (<a href="13-quantization.html">Chapter 13</a>).</li>
+  <li><strong>Get more fast memory.</strong> Use a bigger GPU, several GPUs, or a computer with a large shared memory (see below).</li>
+  <li><strong>Split the model between GPU and CPU.</strong> You then have to accept the speed of the slow part.</li>
+  <li><strong>For MoE models, split by use.</strong> Keep the weights that every token needs on the GPU, and the rarely used experts in RAM (<a href="07-mixture-of-experts.html">Chapter 7</a>).</li>
 </ol>
 
-<h3>Layer offload in llama.cpp</h3>
+<h3>Splitting a model between GPU and CPU</h3>
 
-<p>llama.cpp's <code>-ngl N</code> (<code>--n-gpu-layers</code>) stores the weights of <var>N</var> transformer layers in VRAM. The rest stay in system RAM, and <b>the CPU computes those layers itself</b>. Per token, the GPU runs its layers, the 4,096- or 8,192-element hidden state (8&#8211;16&#160;KiB) crosses PCIe, the CPU runs the remaining layers, and so on. The phases run one after the other, so their times add:</p>
+<p>Tools such as llama.cpp can keep some layers in VRAM and the rest in normal RAM. This is called <strong>offloading</strong>. The CPU computes the layers in RAM by itself. The two parts run one after the other, so their times add up.</p>
 
-<div class="formula">
-  <var>t</var><sub>token</sub> &#8776; <span class="frac"><span><var>W</var><sub>GPU</sub></span><span>BW<sub>GPU</sub></span></span> + <span class="frac"><span><var>W</var><sub>CPU</sub></span><span>BW<sub>DDR</sub></span></span>
-  <span class="where"><var>W</var><sub>GPU</sub>, <var>W</var><sub>CPU</sub> = weight bytes resident on each side; BW = achieved bandwidth of that memory.</span>
-</div>
+<p>Take our 70B model, with about half of it on an RTX 4090. The GPU half needs about 26 ms per token. The CPU half needs about 312 ms. Together that gives about 3 tokens per second.</p>
 
-<p>70B Q4_K_M on an RTX 4090 plus dual-channel DDR5, at 75% of peak on both sides: put about 20&#160;GB on the GPU (leaving room for KV cache and buffers) and 22.5&#160;GB in RAM. GPU part: 20&#160;GB &#247; 756&#160;GB/s = 26&#160;ms. CPU part: 22.5&#160;GB &#247; 72&#160;GB/s = 312&#160;ms. Total 339&#160;ms, about <b>3 tok/s</b>. Running everything on the CPU would take 591&#160;ms (1.7 tok/s). Moving half the model to a GPU that is 10&#215; faster only made the whole thing 1.75&#215; faster. It is Amdahl's law: the slow tier dominates.</p>
+<p>With everything on the CPU, you would get 1.7 tokens per second. So half of the model moved to a GPU that is 10 times faster, but the whole became only 1.75 times faster. The slow part decides the speed.</p>
 
 <figure class="wide">
 <svg id="ch11-split" viewBox="0 0 1000 350" role="img" aria-label="Time per token for 70B Q4_K_M under four placements: all on CPU 591 ms, half on an RTX 4090 339 ms, streaming CPU-resident weights over PCIe 495 ms, and all on two RTX 4090s 56 ms."></svg>
-<figcaption><span class="fig-label">Figure 11.9</span> — Where the time goes for one decode token of a 42.5&#160;GB model under different placements (75% of peak bandwidth everywhere; illustrative). Streaming the CPU-resident half over PCIe for every token is slower than letting the CPU compute it in place.</figcaption>
+<figcaption><span class="fig-label">Figure 11.9</span> — The time for one decode token of a 42.5 GB model, with the weights in different places. Sending the missing half to the GPU for every token is slower than letting the CPU compute it. Illustrative, with 75% of peak bandwidth everywhere.</figcaption>
 </figure>
 
-<p><b>Why not stream the missing weights to the GPU for every token?</b> Because PCIe 5.0 x16 moves at most about 64&#160;GB/s, less than the CPU can read its own DRAM, and the bytes must be read from DRAM anyway to be sent. For decode it never pays. For <b>prefill</b> it does: one transfer of a layer's weights serves a whole batch of prompt tokens (llama.cpp's default physical batch is 512), so the transfer cost is amortized 512 ways while the GPU's compute does the heavy GEMMs. llama.cpp does exactly this by default (<code>--op-offload</code>), which is why its documentation notes that the GPU may still accelerate parts of the computation even with <code>-ngl 0</code>.</p>
+<h3>Unified memory</h3>
 
-<p>Recent llama.cpp builds automate the placement: <code>-ngl</code> defaults to <code>auto</code>, and a <code>--fit</code> pass (on by default) adjusts unset options, such as the number of GPU layers and the context size, so that everything fits with about 1&#160;GiB to spare per device. The load log prints what landed where.</p>
+<p>On Apple’s M-series chips, the CPU and the GPU share one pool of memory. This is called <strong>unified memory</strong>. There is no split and nothing to copy. So a laptop with 128 GB can run a 70B model at 4 bits, at 10+ tokens per second. No single consumer GPU can do that.</p>
 
-<h3>mmap: when RAM is the cache and the SSD is the backing store</h3>
-
-<p>GGUF and safetensors files are laid out so they can be memory-mapped (<a href="06-transformer.html">Chapter 6</a>). By default llama.cpp maps the model file instead of reading it (<code>--load-mode</code>, default <code>auto</code> = mmap where supported). Startup is fast because nothing is read until it is touched; the first token faults the pages in; CPU-resident layers are computed straight out of the page cache with no copy. The OS treats the model like any file: if RAM runs short, it evicts clean model pages and re-reads them from the SSD later. That is the failure mode to recognize: a model somewhat larger than free RAM does not crash, it slows to disk speed. Re-reading 42.5&#160;GB per token from a 7&#160;GB/s NVMe drive is about <b>6 seconds per token</b>. The <code>mlock</code> load modes ask the OS to pin the pages in RAM to prevent this.</p>
-
-<h3>Unified memory: Apple silicon and friends</h3>
-
-<p>On Apple's M-series chips the CPU and GPU share one pool of LPDDR memory on a wide bus. There is no VRAM/RAM split and no PCIe copy: the GPU reads the weights where they lie, at full memory bandwidth (614&#160;GB/s on an M5 Max, 1.2&#160;TB/s on an M5 Ultra). That is why a 128&#160;GB laptop runs 70B models at 4 bits at a usable 10+ tok/s, something no single consumer GPU can do. By default macOS lets the GPU wire only part of the memory (around three quarters on large configurations, according to llama.cpp maintainers; it can be raised with a sysctl on recent macOS). The trade-off is compute: these GPUs have a fraction of an H100's FLOP/s, so prefill of long prompts is several times slower even when decode is fine. NVIDIA's DGX Spark (128&#160;GB, 273&#160;GB/s) and AMD's Ryzen AI Max machines follow the same unified design at lower bandwidth.</p>
+<p>The weak side is compute. These chips have far less of it than an H100, so reading a long prompt takes several times longer.</p>
 
 <aside class="callout warn"><div class="callout-title">Common misconception</div>
-<p>&#8220;It runs, so it fits.&#8221; A model that spills into system RAM or into swap still produces correct tokens, just 10&#8211;1,000&#215; slower. When local inference is mysteriously slow, check where the bytes live before blaming the GPU.</p>
+<p>“It runs, so it fits.” A model that spills into RAM or onto the disk still gives correct tokens. It just gives them 10–1,000 times more slowly. If a local model is strangely slow, first check where its bytes are stored.</p>
 </aside>
+
+<details class="deep-dive"><summary>Go deeper: the offload formula, and llama.cpp settings</summary>
+<p>The setting <code>-ngl N</code> (<code>--n-gpu-layers</code>) puts <var>N</var> layers in VRAM. For each token, one side runs its layers and hands the result to the other over PCIe, the link between the two. This result is one vector of 4,096 or 8,192 numbers, so only 8–16 KiB. Then the other side runs its layers.</p>
+<div class="formula">
+  <var>t</var><sub>token</sub> ≈ <span class="frac"><span><var>W</var><sub>GPU</sub></span><span>BW<sub>GPU</sub></span></span> + <span class="frac"><span><var>W</var><sub>CPU</sub></span><span>BW<sub>DDR</sub></span></span>
+  <span class="where"><var>W</var><sub>GPU</sub>, <var>W</var><sub>CPU</sub>: weight bytes stored on each side. BW: the bandwidth you achieve on that memory.</span>
+</div>
+<p>The example uses 70B in Q4_K_M, an RTX 4090 and dual-channel DDR5, at 75% of the peak on both sides:</p>
+<ul>
+  <li>GPU part: 20 GB ÷ 756 GB/s = 26 ms. The rest of the VRAM is left for the KV cache and buffers.</li>
+  <li>CPU part: 22.5 GB ÷ 72 GB/s = 312 ms.</li>
+  <li>Total: 339 ms (added before rounding), about <b>3 tokens/s</b>.</li>
+  <li>Everything on the CPU: 591 ms, or 1.7 tokens/s.</li>
+</ul>
+<p>This is Amdahl’s law: speeding up one part helps only as much as that part matters.</p>
+<p>Recent llama.cpp versions choose the split for you. <code>-ngl</code> defaults to <code>auto</code>. A <code>--fit</code> step, on by default, adjusts settings you did not choose, such as the number of GPU layers and the context size. It leaves about 1 GiB free per device. The log shows what was placed where.</p>
+</details>
+
+<details class="deep-dive"><summary>Go deeper: why not send the missing weights to the GPU?</summary>
+<p>The GPU is faster, so why not send it the other half of the weights for every token? Because the link is too slow. PCIe 5.0 x16 moves at most about 64 GB/s, which is less than the CPU can read from its own memory. The bytes would have to be read from that memory anyway. For decode, this never pays off.</p>
+<p>For <strong>prefill</strong> it does pay off. One transfer of a layer serves a whole batch of prompt tokens, 512 by default in llama.cpp. So the cost of the transfer is shared by 512 tokens, and the GPU does the heavy math.</p>
+<p>llama.cpp does this by default (<code>--op-offload</code>). That is why its documentation says that the GPU may still speed up some work even with <code>-ngl 0</code>.</p>
+</details>
+
+<details class="deep-dive"><summary>Go deeper: running from disk with mmap</summary>
+<p>Model files in the GGUF and safetensors formats can be <em>memory-mapped</em> (<a href="06-transformer.html">Chapter 6</a>). The program treats the file as if it were already in memory, and the operating system loads each piece when it is first touched. llama.cpp does this by default where it is supported (<code>--load-mode</code>, default <code>auto</code>).</p>
+<p>This has good sides. Startup is fast, because nothing is read until it is needed. The first token then loads the pieces. The CPU computes its layers directly from the system’s file cache, with no extra copy.</p>
+<p>It also has a trap. When RAM runs short, the system drops pieces of the model and reads them from the SSD again later. So a model a bit larger than the free RAM does not crash. It slows down to disk speed. Reading 42.5 GB again for each token from a 7 GB/s NVMe drive takes about <b>6 seconds per token</b>.</p>
+<p>The <code>mlock</code> load modes ask the system to keep the model in RAM, which prevents this.</p>
+</details>
+
+<details class="deep-dive"><summary>Go deeper: unified memory in numbers</summary>
+<ul>
+  <li>The shared memory is LPDDR on a wide connection. The GPU reads the weights where they are, at full speed: 614 GB/s on an M5 Max and 1.2 TB/s on an M5 Ultra.</li>
+  <li>By default, macOS lets the GPU use only part of the memory. On large machines it is around three quarters, according to the llama.cpp maintainers. Recent macOS versions let you raise this with a <code>sysctl</code> setting.</li>
+  <li>NVIDIA’s DGX Spark (128 GB, 273 GB/s) and AMD’s Ryzen AI Max machines use the same unified design, at lower bandwidth.</li>
+</ul>
+</details>
 </section>
 
 <section>
-<h2>Loading a model: cold starts</h2>
+<h2 id="loading-a-model-cold-starts">Loading a model: cold starts</h2>
 
-<p>Before the first token, the weights have to travel from wherever they are stored into GPU memory, and the engine has to prepare. A cold start has four stages:</p>
+<p>Before the first token, the weights have to travel into GPU memory. Starting from nothing is called a <strong>cold start</strong>. It has four steps:</p>
 <ol>
-  <li><b>Fetch</b> the files to the machine, if they are not already on local disk (object storage, a model hub, a network file system).</li>
-  <li><b>Read</b> them from local disk. Safetensors and GGUF need no parsing beyond a small header, so this runs at disk speed (<a href="06-transformer.html">Chapter 6</a>).</li>
-  <li><b>Copy</b> host to GPU over PCIe, ideally from pinned memory and to several GPUs in parallel.</li>
-  <li><b>Warm up</b>: allocate and profile memory (previous section), compile or select kernels, capture CUDA graphs for common batch sizes. Depending on engine and model this takes from seconds to minutes the first time; engines cache the compiled artifacts so later starts are faster.</li>
+  <li><strong>Fetch</strong> the files over the network, if they are not on the local disk yet.</li>
+  <li><strong>Read</strong> them from the disk into RAM.</li>
+  <li><strong>Copy</strong> them from RAM to the GPU.</li>
+  <li><strong>Warm up.</strong> The engine reserves memory and prepares its GPU programs.</li>
 </ol>
 
 <figure class="wide">
 <svg id="ch11-cold" viewBox="0 0 1000 360" role="img" aria-label="Log-scale bars of the time to move model weights across each hop: from object storage at 10 Gbit/s, from a local NVMe drive, and across PCIe, for an 8B and a 70B model in BF16."></svg>
-<figcaption><span class="fig-label">Figure 11.10</span> — Time to move the weights across each hop of a cold start, for Llama&#160;3.1&#160;8B (16.06&#160;GB) and 70B (141&#160;GB) in BF16, at nominal speeds: 10&#160;Gbit/s network (1.25&#160;GB/s), PCIe 4.0 NVMe (7&#160;GB/s), PCIe 5.0 host-to-GPU (about 50&#160;GB/s achieved, one link). Warm-up time is engine-dependent and shown as a range.</figcaption>
+<figcaption><span class="fig-label">Figure 11.10</span> — The time to move the weights through each step, for Llama 3.1 8B (16.06 GB) and 70B (141 GB) in BF16. The speeds are nominal: a 10 Gbit/s network, a 7 GB/s disk, and about 50 GB/s to the GPU. Warm-up depends on the engine, so it is shown as a range.</figcaption>
 </figure>
 
-<p>The lesson is that a cold start is dominated by the slowest hop, usually the network. A 70B model takes about two minutes just to download at 10&#160;Gbit/s. Production systems therefore keep weights on local NVMe or in RAM, keep replicas warm, and use engine features that snapshot or &#8220;sleep&#8221; a loaded model so it can resume in seconds. Scaling a fleet up and down around these costs is a serving problem (<a href="15-serving.html">Chapter 15</a>).</p>
+<p>Most of the time goes to the slowest step, which is usually the network. At 10 Gbit/s, the download of a 70B model alone takes about two minutes. So production servers keep the weights on a local disk or in RAM, and they keep loaded copies of the model ready (<a href="15-serving.html">Chapter 15</a>).</p>
+
+<details class="deep-dive"><summary>Go deeper: what happens in each step</summary>
+<ul>
+  <li><b>Fetch.</b> The files come from object storage, a model hub or a network file system. A 10 Gbit/s link moves 1.25 GB/s.</li>
+  <li><b>Read.</b> Safetensors and GGUF files need almost no parsing, only a small header. So reading runs at disk speed (<a href="06-transformer.html">Chapter 6</a>). The figure assumes an NVMe drive on PCIe 4.0.</li>
+  <li><b>Copy.</b> The copy runs over PCIe. The figure assumes one PCIe 5.0 link. It is best done from <em>pinned</em> memory, which the system may not move, and to several GPUs at the same time.</li>
+  <li><b>Warm up.</b> The engine reserves and measures memory, as in “how vLLM divides the memory”. It compiles or selects kernels, and records CUDA graphs for common batch sizes. The first time, this takes seconds to minutes, depending on the engine and the model. Engines save the compiled parts, so later starts are faster.</li>
+</ul>
+<p>Some engines can also take a snapshot of a loaded model, or put it to “sleep”. It can then continue within seconds.</p>
+</details>
 </section>
 
 <section>
-<h2>One model, many GPUs</h2>
+<h2 id="one-model-many-gpus">One model, many GPUs</h2>
 
-<p><b>The problem.</b> Llama&#160;3.1&#160;70B in BF16 is 141&#160;GB; one H100 holds 80. And even when a model fits, one GPU's bandwidth caps decode speed. There are two basic ways to spread one model over several GPUs, and they behave very differently during decode.</p>
+<p>Llama 3.1 70B in BF16 is 141 GB. One H100 holds 80 GB. And even when a model fits, the bandwidth of one GPU limits how fast it can write. There are two basic ways to spread one model over several GPUs.</p>
 
-<p><b>Pipeline parallelism (PP)</b> gives each GPU a contiguous range of layers. A token's hidden state (8,192 BF16 values = 16&#160;KiB for the 70B) passes from stage to stage. Communication is tiny and happens once per stage boundary, so PP works even across machines over ordinary networks. But at batch 1 the stages run one after another: GPU 1 waits while GPU 0 works. Memory capacity adds up; bandwidth does not. To keep all stages busy you need several independent sequences in flight, like an instruction pipeline needs independent instructions.</p>
+<p><strong>Pipeline parallelism (PP): each GPU holds some of the layers.</strong> A token goes through the first GPU, then through the second. This adds up the memory. But for a single user it adds no speed, because one GPU waits while the other works. To keep all GPUs busy, you need several requests on their way at the same time.</p>
 
-<p><b>Tensor parallelism (TP)</b> splits every layer across the GPUs, Megatron-style (<a href="08-pretraining.html">Chapter 8</a> shows the column/row split): each GPU owns a slice of the attention heads and a slice of the FFN columns in <i>every</i> layer. All GPUs work on the same token at the same time, each streaming only its share of the weights, so bandwidths add and batch-1 decode gets faster. The price is synchronization: after the attention block and after the FFN block, the partial results must be summed across GPUs with an <b>all-reduce</b> (<a href="02-numbers-and-hardware.html">Chapter 2</a>). That is 2 all-reduces per layer, 160 per token for the 70B.</p>
+<p><strong>Tensor parallelism (TP): each GPU holds a slice of every layer.</strong> All GPUs work on the same token at the same time, and each one reads only its own share of the weights. So the memory adds up, and the bandwidth adds up too. Even a single user gets a faster answer.</p>
+
+<p>TP has a price. Twice in every layer, the GPUs must add their partial results together. This is called an <strong>all-reduce</strong> (<a href="02-numbers-and-hardware.html">Chapter 2</a>). So TP needs a very quick connection between the GPUs, such as NVLink, NVIDIA’s fast link between GPUs.</p>
 
 <figure class="stepper f11 wide" data-steps="5" data-interval="4200">
 <svg viewBox="0 0 1000 440" role="img" aria-label="Stepper comparing pipeline parallelism and tensor parallelism for Llama 3.1 70B in BF16 on two H100 GPUs at batch 1, with timelines.">
@@ -1117,255 +1355,486 @@
   </g>
 </svg>
 <div class="step-captions">
-  <p data-step-only="1"><b>Step 1.</b> The 70B model in BF16 does not fit on one 80&#160;GB GPU. Even if it did, streaming 139&#160;GB per token at 3.35&#160;TB/s would cap decode at about 24 tok/s.</p>
-  <p data-step-only="2"><b>Step 2 · Pipeline parallel.</b> GPU 0 runs layers 1&#8211;40 and sends a 16&#160;KiB hidden state to GPU 1, which runs layers 41&#8211;80. At batch 1 each GPU is idle half the time and the token takes as long as on one imaginary 160&#160;GB GPU: about 24 tok/s at best.</p>
-  <p data-step-only="3"><b>Step 3 · Filling the pipeline.</b> With a second sequence in flight, GPU 0 starts sequence B while GPU 1 finishes A. Throughput doubles; per-sequence latency does not improve. PP buys capacity and throughput, not single-stream speed.</p>
-  <p data-step-only="4"><b>Step 4 · Tensor parallel.</b> Both GPUs work on every layer of the same token at once, each streaming 69.5&#160;GB. The token is done in about 20.7&#160;ms plus communication, roughly twice as fast as PP at batch 1.</p>
-  <p data-step-only="5"><b>Step 5 · The cost of TP.</b> Inside each layer, the GPUs must exchange and sum partial results twice. The messages are tiny, so what matters is latency, not bandwidth. That is why TP is used inside one NVLink domain and PP (or expert parallelism) across machines.</p>
+  <p data-step-only="1"><b>Step 1.</b> The 70B model in BF16 does not fit on one 80 GB GPU. Even if it did, reading 139 GB per token at 3.35 TB/s would allow only about 24 tokens per second.</p>
+  <p data-step-only="2"><b>Step 2 · Pipeline parallel.</b> GPU 0 runs layers 1–40 and sends a small 16 KiB vector to GPU 1, which runs layers 41–80. With one user, each GPU is idle half of the time. The limit is still about 24 tokens per second, as if one GPU had 160 GB.</p>
+  <p data-step-only="3"><b>Step 3 · Filling the pipeline.</b> Now there are two sequences. GPU 0 starts on B while GPU 1 finishes A. The total throughput doubles, but each user still waits as long as before.</p>
+  <p data-step-only="4"><b>Step 4 · Tensor parallel.</b> Both GPUs work on every layer of the same token, and each reads 69.5 GB. The token is done in about 20.7 ms plus communication. For one user, that is roughly twice as fast as PP.</p>
+  <p data-step-only="5"><b>Step 5 · The cost of TP.</b> Inside each layer, the GPUs exchange and add partial results twice. The messages are tiny, so what counts is how quickly each one arrives. This is why TP is used between GPUs joined by NVLink, and PP (or expert parallelism, for MoE models) between machines.</p>
 </div>
-<figcaption><span class="fig-label">Figure 11.11</span> — Pipeline vs tensor parallelism for decode at batch 1 (Llama&#160;3.1&#160;70B, BF16, 2 H100s; times are bandwidth lower bounds, all-reduce latency illustrative).</figcaption>
+<figcaption><span class="fig-label">Figure 11.11</span> — Pipeline and tensor parallelism for one user (Llama 3.1 70B, BF16, two H100s). The times are the best that the bandwidth allows. The all-reduce times are illustrative.</figcaption>
 </figure>
 
-<p>Practical rules that follow:</p>
+<p>In practice:</p>
 <ul>
-  <li><b>TP inside a server, over NVLink.</b> TP degree is usually 2, 4 or 8, and it should divide the number of KV heads (8 for all Llama&#160;3.1 models) so that each GPU holds whole KV heads; with more GPUs than KV heads the KV cache must be replicated. Beyond the speedup, TP also splits the KV cache, which raises the possible batch size.</li>
-  <li><b>PP across servers.</b> Llama&#160;3.1&#160;405B in BF16 (812&#160;GB) does not fit in one 8&#215;H100 server (640&#160;GB); a common layout is TP&#160;=&#160;8 within each server and PP&#160;=&#160;2 across two servers. In FP8 (406&#160;GB) it fits in one server.</li>
-  <li><b>Consumer GPUs over PCIe</b> (two RTX 4090s) usually use layer splitting (llama.cpp's default <code>--split-mode layer</code>): capacity adds, speed stays that of one card, as the 2&#215;3090 row in the earlier table showed.</li>
-  <li><b>Data parallelism</b> (independent replicas) scales throughput linearly with no communication, if the model fits on each replica. <b>Expert parallelism</b> spreads MoE experts across GPUs with all-to-all traffic (<a href="07-mixture-of-experts.html">Chapter 7</a>). Combining these at scale is <a href="15-serving.html">Chapter 15</a>.</li>
+  <li><strong>Inside one server</strong>, use TP. The GPUs in a server are usually joined by NVLink.</li>
+  <li><strong>Between servers</strong>, use PP. It sends very little data, so a normal network is enough.</li>
+  <li><strong>At home, with two cards on PCIe</strong> (the standard link inside a PC), people usually split by layers. You get more memory, but the speed of one card.</li>
+  <li><strong>If the model fits on one GPU</strong> and you only have more users, run several full copies. This is <strong>data parallelism</strong>.</li>
 </ul>
+
+<details class="deep-dive"><summary>Go deeper: rules and numbers for splitting a model</summary>
+<ul>
+  <li><b>What PP sends.</b> One vector per token at each border between GPUs. For the 70B model that is 8,192 BF16 values, or 16 KiB. Keeping all stages busy needs several independent sequences, just as a CPU pipeline needs independent instructions.</li>
+  <li><b>What TP splits.</b> Each GPU owns some of the attention heads and some of the FFN columns, in every layer. <a href="08-pretraining.html">Chapter 8</a> shows this Megatron-style split. There is one all-reduce after the attention block and one after the FFN block. That makes 2 per layer, or 160 per token for the 70B model.</li>
+  <li><b>How many GPUs for TP.</b> Usually 2, 4 or 8. The number should divide the number of KV heads, which is 8 for all Llama 3.1 models. Then each GPU holds whole KV heads. With more GPUs than KV heads, parts of the KV cache must be copied. TP also splits the KV cache, so larger batches fit.</li>
+  <li><b>Combining both.</b> Llama 3.1 405B in BF16 (812 GB) does not fit in one server with eight H100s (640 GB). A common layout is TP = 8 inside each server and PP = 2 across two servers. In FP8 (406 GB) it fits in one server.</li>
+  <li><b>Consumer GPUs.</b> Splitting by layers is the default in llama.cpp (<code>--split-mode layer</code>). The 2 × RTX 3090 row in “the formula against real measurements” shows the speed of one card.</li>
+  <li><b>Data parallelism</b> scales throughput in a straight line, because the copies do not have to communicate.</li>
+  <li><b>Expert parallelism</b> spreads the experts of an MoE model over GPUs. Then every GPU sends data to every other one (<a href="07-mixture-of-experts.html">Chapter 7</a>).</li>
+</ul>
+<p><a href="15-serving.html">Chapter 15</a> combines all of these at scale.</p>
+</details>
 </section>
 
 <section>
-<h2>Why output tokens cost more than input tokens</h2>
+<h2 id="why-output-tokens-cost-more-than-input-tokens">Why output tokens cost more than input tokens</h2>
 
-<p>API prices almost always charge several times more per output token than per input token (<a href="15-serving.html">Chapter 15</a> covers actual prices). The compute view explains why. Both kinds of token cost about the same FLOPs. What differs is how efficiently the hardware can produce them, i.e. how much GPU time each one occupies:</p>
+<p>When you use a model through an API, an output token almost always costs several times more than an input token. Yet both need about the same number of FLOPs. Here is why:</p>
 
 <ul>
-  <li><b>An input token</b> is processed in prefill, inside a big GEMM that runs near the compute roof. At 50% MFU an H100 prefills Llama&#160;3.1&#160;8B at about 34,000 tokens/s: <b>about 29&#160;&#181;s of GPU time per input token</b>.</li>
-  <li><b>An output token</b> needs its own decode step, which is memory-bound. Even at a large batch, each output token occupies several times more GPU time, and at small batches far more. It also keeps its KV cache resident in scarce GPU memory for the whole generation, which limits how many other requests can share the GPU.</li>
+  <li><strong>An input token</strong> is handled in prefill, together with many others. This uses the GPU well. In our latency example, the H100 spends about 29 µs on each one.</li>
+  <li><strong>An output token</strong> needs its own decode step, which is memory-bound. Even in a large batch, it takes several times more GPU time. In a small batch, it takes far more.</li>
+  <li><strong>Output also blocks memory.</strong> The KV cache of the request stays in GPU memory for the whole answer. That leaves less room for other requests.</li>
 </ul>
 
 <figure class="wide">
 <svg id="ch11-cost" viewBox="0 0 1000 340" role="img" aria-label="GPU microseconds per token on a log scale for Llama 3.1 8B on an H100: prefill about 29, decode at batch 256 about 78, batch 64 about 153, batch 8 about 850, batch 1 about 6400."></svg>
-<figcaption><span class="fig-label">Figure 11.12</span> — GPU time per token, Llama&#160;3.1&#160;8B in BF16 on one H100 (log scale). Prefill: a 2,000-token prompt at 50% MFU. Decode: the batching model from Figure 11.6 (1,024 tokens of context, &#951;&#160;=&#160;0.75). Illustrative model numbers, not prices.</figcaption>
+<figcaption><span class="fig-label">Figure 11.12</span> — GPU time per token for Llama 3.1 8B (BF16) on one H100, on a log scale. Prefill uses a 2,000-token prompt at 50% MFU. Decode uses the batching model from Figure 11.6, with 1,024 tokens of context and η = 0.75. These are illustrative numbers from a model, not prices.</figcaption>
 </figure>
 
-<p>Even a well-batched server spends roughly 3&#8211;5&#215; more GPU time per output token than per input token, and that ratio is in the same range as typical price ratios. Cached input tokens, whose KV is reused instead of recomputed, are cheaper still (<a href="12-kv-cache.html">Chapter 12</a>). Reasoning tokens are output tokens, with all of the above costs (<a href="10-reasoning.html">Chapter 10</a>).</p>
+<p>Even with good batching, an output token takes roughly 3–5 times more GPU time than an input token. Typical price gaps are in the same range. <a href="15-serving.html">Chapter 15</a> covers real prices.</p>
+
+<p><strong>Cached input tokens</strong> are cheaper still, because the server reuses their keys and values (<a href="12-kv-cache.html">Chapter 12</a>). <strong>Reasoning tokens</strong> are output tokens, so they cost the full amount (<a href="10-reasoning.html">Chapter 10</a>).</p>
 </section>
 
 <section>
-<h2>CPUs, phones and the edge</h2>
+<h2 id="cpus-phones-and-the-edge">CPUs, phones and the edge</h2>
 
-<p>The same formula governs every device: decode speed &#8776; memory bandwidth &#247; bytes per token; prefill speed &#8776; usable FLOP/s &#247; 2<var>N</var>.</p>
+<p>The same two rules work on every device, from a phone to a data center:</p>
 <ul>
-  <li><b>Desktop CPUs</b> have plenty of RAM but only 60&#8211;100&#160;GB/s of bandwidth on two DDR5 channels. They decode small quantized models (1&#8211;8B at 4 bits) at a few to 20 tok/s. Prefill is the weak spot: a CPU has one to two orders of magnitude fewer FLOP/s than a GPU, so long prompts take a long time. llama.cpp uses SIMD dot products on packed low-bit weights (AVX2/AVX-512, ARM NEON/SVE, plus matrix extensions such as AMX or SME where present).</li>
-  <li><b>Server CPUs</b> with 12 DDR5 channels per socket reach roughly 460&#8211;600&#160;GB/s theoretical (12 &#215; 8&#160;B &#215; 4,800&#8211;6,000&#160;MT/s), comparable to an M5 Max, with terabytes of capacity. That is enough to decode large MoE models whose active parameters are small.</li>
-  <li><b>Phones and laptops</b> run 1&#8211;8B models at 4 bits on LPDDR memory (tens of GB/s up to a few hundred), using the GPU or an NPU. Memory capacity is the binding limit: the OS, apps and the model share 8&#8211;16&#160;GB. Energy matters as much as speed, and moving bytes from DRAM costs far more energy than the arithmetic, which is one more reason low-bit weights dominate on-device.</li>
+  <li>Decode speed ≈ memory bandwidth ÷ bytes per token.</li>
+  <li>Prefill speed ≈ usable FLOPs per second ÷ FLOPs per token.</li>
 </ul>
+
+<p><strong>A desktop CPU</strong> has plenty of memory, but that memory is slow. It writes at a few to 20 tokens per second with small 4-bit models. Long prompts are its weak spot, because a CPU has far less compute than a GPU.</p>
+
+<p><strong>On a phone</strong>, the size of the memory is the hard limit. The system, the apps and the model all share 8–16 GB. Energy matters too. Moving a byte from memory costs far more energy than doing math with it, which is one more reason to use weights with few bits.</p>
+
+<details class="deep-dive"><summary>Go deeper: CPUs, servers and phones in numbers</summary>
+<ul>
+  <li><b>FLOPs per token</b> in prefill are about 2<var>N</var>, where <var>N</var> is the number of parameters.</li>
+  <li><b>Desktop CPUs</b> get only 60–100 GB/s from two DDR5 channels. “Small models” here means 1–8B parameters at 4 bits. A CPU has 10 to 100 times fewer FLOP/s than a GPU. llama.cpp uses special CPU instructions that work on many small numbers at once (SIMD): AVX2/AVX-512, ARM NEON/SVE, and matrix extensions such as AMX or SME where they exist.</li>
+  <li><b>Server CPUs</b> with 12 DDR5 channels per socket reach roughly 460–600 GB/s in theory (12 × 8 B × 4,800–6,000 MT/s). That is similar to an M5 Max, but with terabytes of memory. It is enough for large MoE models that use few parameters per token.</li>
+  <li><b>Phones and laptops</b> run 1–8B models at 4 bits, on the GPU or on an NPU, a chip made for neural networks. Their LPDDR memory delivers from tens of GB/s up to a few hundred.</li>
+</ul>
+</details>
 </section>
 
 <section>
-<h2>What hardware do I need?</h2>
+<h2 id="what-hardware-do-i-need">What hardware do I need?</h2>
 
-<p>A quick lookup, using everything above. &#8220;Fits&#8221; means weights plus one 8K-token sequence of KV cache plus about 2&#160;GB of overhead. Speeds are bandwidth upper bounds at batch 1; expect 60&#8211;80% of them.</p>
-
-<div class="table-wrap">
-<table class="data">
-  <tr><th>Model</th><th>Weights</th><th class="num">Weight size</th><th class="num">KV @ 8K</th><th>Smallest comfortable hardware</th><th class="num">Decode bound (tok/s)</th></tr>
-  <tr><td>Llama 3.1 8B</td><td>BF16</td><td class="num">16.1 GB</td><td class="num">1 GiB</td><td>one 24 GB GPU; 32 GB Mac</td><td class="num">4090: 67 &#183; H100: 223</td></tr>
-  <tr><td>Llama 3.1 8B</td><td>4-bit (Q4_K_M)</td><td class="num">4.9 GB</td><td class="num">1 GiB</td><td>8 GB GPU; 16 GB Mac; any modern CPU</td><td class="num">DDR5: 19 &#183; M5 Max: 125 &#183; 4090: 205</td></tr>
-  <tr><td>Qwen3-32B</td><td>BF16</td><td class="num">65.5 GB</td><td class="num">2 GiB</td><td>one 80 GB GPU; 96 GB+ Mac</td><td class="num">H100: 52</td></tr>
-  <tr><td>Qwen3-32B</td><td>4-bit</td><td class="num">&#8776; 20 GB</td><td class="num">2 GiB</td><td>one 32 GB GPU (24 GB with short context)</td><td class="num">4090: 51 &#183; 5090: 90</td></tr>
-  <tr><td>Llama 3.1 70B</td><td>FP8</td><td class="num">70.6 GB</td><td class="num">2.5 GiB</td><td>one H200 (an H100 leaves little room for KV)</td><td class="num">H200: 69</td></tr>
-  <tr><td>Llama 3.1 70B</td><td>BF16</td><td class="num">141 GB</td><td class="num">2.5 GiB</td><td>2&#215;H200 or 4&#215;H100 (TP); 256 GB Mac</td><td class="num">4&#215;H100: 96 &#183; M5 Ultra: 8.6</td></tr>
-  <tr><td>Llama 3.1 70B</td><td>4-bit (Q4_K_M)</td><td class="num">42.5 GB</td><td class="num">2.5 GiB</td><td>2&#215;24 GB GPUs; 64 GB Mac (tight)</td><td class="num">2&#215;4090 (layer split): 24 &#183; M5 Max: 14</td></tr>
-  <tr><td>Llama 3.1 405B</td><td>FP8</td><td class="num">406 GB</td><td class="num">3.9 GiB</td><td>8&#215;H100 (640 GB), TP = 8</td><td class="num">8&#215;H100: &#8776; 66</td></tr>
-  <tr><td>Llama 3.1 405B</td><td>4-bit</td><td class="num">&#8776; 245 GB</td><td class="num">3.9 GiB</td><td>M5 Ultra 512 GB</td><td class="num">&#8776; 5</td></tr>
-  <tr><td>gpt-oss-120b (MoE)</td><td>MXFP4 experts</td><td class="num">&#8776; 65 GB</td><td class="num">small</td><td>one 80 GB GPU; 96 GB+ Mac</td><td class="num">reads only &#8776; 5 GB/token (<a href="07-mixture-of-experts.html">Ch. 7</a>)</td></tr>
-</table>
-</div>
-<p class="small muted">Decode bounds use weights streamed per token (embedding table excluded) and ignore KV reads and communication. Multi-GPU entries assume tensor parallelism with bandwidths adding. KV sizes per 8,192-token sequence in BF16: 128&#160;KiB/token (8B), 256&#160;KiB (Qwen3-32B), 320&#160;KiB (70B), 504&#160;KiB (405B).</p>
-
-<aside class="callout key"><div class="callout-title">Key takeaway</div>
-<p>Three numbers answer almost every inference question: <b>bytes of weights</b> (does it fit, and how fast can decode be: bandwidth &#247; bytes), <b>KV bytes per token</b> (how much context and concurrency fit), and <b>FLOP/s</b> (how fast prefill and large batches run). Everything else is efficiency.</p>
-</aside>
-</section>
-
-<section class="build">
-<h2><span class="build-tag">Build it</span>A speed-limit profiler: predict, then measure, prefill, decode and memory on your own GPU</h2>
-
-<div class="build-meta">
-  <span><b>Time</b>16&#8211;24 hours</span>
-  <span><b>Level</b>Intermediate&#8211;advanced</span>
-  <span><b>Stack</b>Python, PyTorch, transformers, accelerate, matplotlib; llama.cpp and (optionally) vLLM as reference engines</span>
-  <span><b>Hardware</b>1 NVIDIA GPU, 24 GB+ (80 GB reproduces the H100 numbers one to one); 32 GB+ RAM; ~50 GB disk</span>
-  <span><b>Uses</b>Sections: Prefill and decode, One decode step byte by byte, The roofline applied to LLMs, Latency: TTFT and TPOT, The decode speed limit, Batching, The VRAM budget, When the model does not fit, Loading a model: cold starts</span>
-</div>
-
-<p>This chapter makes a strong claim: you can predict an LLM's speed and memory with arithmetic, before you run it. Bytes of weights, KV bytes per token and FLOP/s, and the rest is efficiency. In this project you test that claim on your own machine. You build <code>speedlimit</code>, a small Python package with two halves. The first is a paper model that computes every number in this chapter from a <code>config.json</code> and a datasheet. The second is a set of benchmarks that measure the same quantities on a real GPU, from one 33.5&#160;MB GEMV up to Llama&#160;3.1&#160;8B decoding static batches until memory runs out.</p>
-
-<p>Every section above ends in a formula and an H100 number. You turn each one into a ratio: measured &#247; predicted. A ratio of 0.7 is your MBU, and the formula held. A ratio of 0.3 or 1.6 means you found something the formula ignores: the L2 cache, Python launch overhead, a cache that copies itself every step, an attention path that expands 8 KV heads to 32. Explaining those ratios is where the chapter stops being something you read and becomes something you know.</p>
-
-<p>At the end you have a calibrated &#8220;will it fit, and how fast?&#8221; tool for your own hardware, a folder of plots that reproduce Figures 11.4, 11.6 and 11.9 from your own measurements, and a one-page report with every claim of this chapter next to your numbers.</p>
-
-<h3>The deliverable</h3>
-<ul>
-  <li><code>speedlimit/predict.py</code> + <code>tests/test_predict.py</code>: the paper model, with this chapter's numbers as unit tests.</li>
-  <li><code>speedlimit/calibrate.py</code>: writes <code>machine.json</code> with your measured copy bandwidth, BF16 GEMM FLOP/s, host-to-device bandwidth (pinned and pageable) and disk read speed.</li>
-  <li><code>bench/</code>: <code>decode_step.py</code> (the byte-by-byte table, measured), <code>roofline.py</code>, <code>e2e.py</code> (TTFT, TPOT, MBU), <code>batching.py</code> (step-time fit and OOM edge), <code>offload.py</code> and <code>coldstart.py</code>.</li>
-  <li><code>results/</code>: CSVs, the plots, and <code>REPORT.md</code>: one row per claim in the table below, with predicted, measured, ratio, and one line of explanation for every ratio outside 0.6&#8211;1.0.</li>
-</ul>
-
-<h3>The claims you will check</h3>
-<div class="table-wrap">
-<table class="data">
-  <tr><th>Claim (Llama&#160;3.1&#160;8B, BF16)</th><th>Section</th><th class="num">Chapter's H100 number</th><th>What you measure</th></tr>
-  <tr><td>Bytes and time of one decode step</td><td>One decode step, byte by byte</td><td class="num">436.2&#160;MB/layer, 15.01&#160;GB, 4.48&#160;ms</td><td>a synthetic replay, kernel by kernel</td></tr>
-  <tr><td>Decode needs a big batch to hit compute</td><td>The roofline, applied to LLMs</td><td class="num"><var>B</var>* = 295 (4090: 164)</td><td>the knee of time vs tokens per pass</td></tr>
-  <tr><td>The KV cache does not batch</td><td>The catch: the KV cache does not batch</td><td class="num">&#8776; 4 FLOPs/byte</td><td>decode attention time vs <var>B</var></td></tr>
-  <tr><td>Prefill is compute-bound</td><td>Latency: TTFT, TPOT</td><td class="num">29.0&#160;TFLOP, 59&#160;ms for 2,000 tokens</td><td>TTFT and MFU vs prompt length</td></tr>
-  <tr><td>Decode speed limit and MBU</td><td>The decode speed limit</td><td class="num">223 bound, ~152 measured; 173 at 32K</td><td>TPOT vs context, eager vs compiled</td></tr>
-  <tr><td>One weight read, many tokens</td><td>Batching</td><td class="num">156 &#8594; 6,535 tok/s (<var>B</var> 1 &#8594; 64)</td><td>step time <var>T</var>(<var>B</var>), trade-off curve</td></tr>
-  <tr><td>Everything left over becomes KV</td><td>The VRAM budget</td><td class="num">14.96&#160;GiB weights, &#8776;453,000 KV tokens</td><td>a memory ledger and the real OOM edge</td></tr>
-  <tr><td>The slow tier dominates</td><td>Layer offload in llama.cpp</td><td class="num">half on a 10&#215; GPU &#8594; only 1.75&#215;</td><td>an <code>-ngl</code> sweep</td></tr>
-  <tr><td>The slowest hop sets the cold start</td><td>Loading a model: cold starts</td><td class="num">bytes &#247; slowest link</td><td>a per-hop load ledger</td></tr>
-</table>
-</div>
-
-<h3>Setup</h3>
-<p>Use <code>meta-llama/Llama-3.1-8B</code> (accept the license on its model page first). Its 16.06&#160;GB fits a 24&#160;GB card with a modest KV budget. If you have no license or only 24&#160;GB, run Milestones 4 and 5 on <code>Qwen/Qwen2.5-1.5B</code> as well: it is ungated, ties its embeddings (so it exercises the other branch of the &#8220;223 or 209?&#8221; rule), and, being small, it shows the low MBU that the chapter predicts for small models on fast GPUs. Milestones 2 and 3 need no download at all: decode speed depends on shapes and bytes, not on the values of the weights.</p>
-<pre><code>pip install torch transformers accelerate matplotlib numpy pytest gguf
-pip install vllm                                  <span class="c"># optional reference engine (M4, M5)</span>
-hf download meta-llama/Llama-3.1-8B --local-dir models/llama-3.1-8b
-git clone https://github.com/ggml-org/llama.cpp   <span class="c"># M6: build with -DGGML_CUDA=ON</span>
-
-speedlimit/
-  speedlimit/predict.py  calibrate.py  timing.py  configs/*.json
-  bench/decode_step.py  roofline.py  e2e.py  batching.py  offload.py  coldstart.py
-  tests/test_predict.py
-  results/                                        <span class="c"># CSV, PNG, REPORT.md</span></code></pre>
-
-<h3>Milestones</h3>
-<ol class="milestones">
-  <li>
-    <div class="ms-title">The paper model: this chapter as a test suite</div>
-    <p>Write <code>predict.py</code>: pure arithmetic from a Hugging Face <code>config.json</code> and a hardware spec, no GPU. It must produce the per-kernel byte table from <b>One decode step, byte by byte</b>; <var>W</var><sub>read</sub> with the embedding rule from &#8220;223 or 209?&#8221; (excluded when untied, read in full as the LM head when tied); <var>s</var><sub>kv</sub> = 2&#183;<var>L</var>&#183;<var>h</var><sub>kv</sub>&#183;<var>d</var><sub>h</sub>&#183;bytes; prefill FLOPs (weights plus the causal attention term); the decode bound with context and a tensor-parallel split; <var>B</var>* = ridge &#215; <var>b</var>/2; the step-time model <var>T</var>(<var>B</var>) from <b>Batching</b>; and the KV budget from <b>How vLLM sizes it</b>. Everything later is &#8220;measured &#247; predicted&#8221;, so this file is your yardstick. Support q/k/v biases (Qwen2.5 has them) and tied embeddings.</p>
-    <pre><code><span class="k">@dataclass</span>
-<span class="k">class</span> <span class="f">Model</span>:                       <span class="c"># every field comes from config.json</span>
-    L: int; d: int; d_ff: int; h: int; h_kv: int; d_h: int; V: int
-    tied: bool; qkv_bias: bool = False; b_w: float = 2.0; b_kv: float = 2.0
-
-<span class="k">def</span> <span class="f">layer_bytes</span>(m: Model) -&gt; dict[str, int]: ...   <span class="c"># one entry per kernel</span>
-<span class="k">def</span> <span class="f">w_read</span>(m: Model, strict: bool = True) -&gt; int: ...
-<span class="k">def</span> <span class="f">s_kv</span>(m: Model) -&gt; int: ...
-<span class="k">def</span> <span class="f">decode_tok_s</span>(m, hw, ctx=<span class="n">0</span>, tp=<span class="n">1</span>, eta=<span class="n">1.0</span>) -&gt; float: ...
-<span class="k">def</span> <span class="f">prefill_flops</span>(m, n: int) -&gt; float: ...
-<span class="k">def</span> <span class="f">step_time</span>(m, hw, B, c, eta, mfu, t_fixed) -&gt; float: ...
-<span class="k">def</span> <span class="f">kv_tokens</span>(m, total, util, act, runtime) -&gt; int: ...
-
-<span class="k">def</span> <span class="f">test_one_decode_step</span>():
-    m, h100 = Model.from_config(<span class="s">"configs/llama-3.1-8b.json"</span>), HW(<span class="s">"H100"</span>, <span class="n">3.35e12</span>, <span class="n">989e12</span>)
-    <span class="k">assert</span> sum(layer_bytes(m).values()) == approx(<span class="n">436.2e6</span>, rel=<span class="n">1e-3</span>)
-    <span class="k">assert</span> decode_tok_s(m, h100) == approx(<span class="n">223</span>, abs=<span class="n">1</span>)
-    <span class="k">assert</span> decode_tok_s(m, h100, ctx=<span class="n">32768</span>) == approx(<span class="n">173</span>, abs=<span class="n">1</span>)</code></pre>
-    <p class="check">At least 12 chapter numbers pass as tests: 436.2&#160;MB per layer, 15.01&#160;GB and 223&#160;tok/s (209 with <code>strict=False</code>), 128&#160;KiB per token, 29.0&#160;TFLOP and 59&#160;ms for a 2,000-token prompt at 50% MFU, 173&#160;tok/s at 32K context, <var>B</var>* = 295 (H100) and 164 (4090), 48&#160;tok/s for the 70B with TP&#160;=&#160;2, 42&#160;FLOPs/byte for <var>B</var>&#160;=&#160;128 &#215; 2,048 tokens, 156 / 6,535 / 12,768&#160;tok/s for the batching model at <var>B</var> = 1 / 64 / 256, and about 453,000 KV tokens (55 sequences at 8K) on an H100. For Qwen2.5-1.5B, <var>w_read</var> equals the full 3.09&#160;GB of weights, because the tied table is read in full.</p>
-  </li>
-  <li>
-    <div class="ms-title">Calibrate your roofs, then replay one decode step kernel by kernel</div>
-    <p>First measure the two roofs of your own GPU: copy bandwidth (a 4&#160;GiB buffer or larger; a copy reads <i>and</i> writes) and BF16 GEMM FLOP/s (8,192&#179;). Save them to <code>machine.json</code>; every later ratio uses them alongside the datasheet values. Then build a synthetic Llama&#160;3.1&#160;8B: 32 layers of random BF16 matrices with the real shapes, plus the LM head, about 15&#160;GB in total. Time each kernel of the table in <b>One decode step, byte by byte</b> as an <var>M</var>&#160;=&#160;1 GEMV, then the whole step back to back. Print the chapter's table with three new columns: measured &#181;s, achieved GB/s and per-kernel MBU.</p>
-    <pre><code><span class="k">def</span> <span class="f">time_cuda</span>(fn, iters=<span class="n">50</span>, warmup=<span class="n">5</span>) -&gt; float:
-    <span class="s">"""Median seconds per call, from torch.cuda.Event pairs."""</span>
-
-SHAPES = {<span class="s">"qkv"</span>: (<span class="n">6144</span>, <span class="n">4096</span>), <span class="s">"o"</span>: (<span class="n">4096</span>, <span class="n">4096</span>),       <span class="c"># (out, in), like nn.Linear</span>
-          <span class="s">"gate_up"</span>: (<span class="n">28672</span>, <span class="n">4096</span>), <span class="s">"down"</span>: (<span class="n">4096</span>, <span class="n">14336</span>)}
-layers = [{k: torch.randn(o, i, dtype=torch.bfloat16, device=<span class="s">"cuda"</span>)
-           <span class="k">for</span> k, (o, i) <span class="k">in</span> SHAPES.items()} <span class="k">for</span> _ <span class="k">in</span> range(<span class="n">32</span>)]
-lm_head = torch.randn(<span class="n">128256</span>, <span class="n">4096</span>, dtype=torch.bfloat16, device=<span class="s">"cuda"</span>)</code></pre>
-    <p class="check">The whole step lands within 15% of <var>W</var><sub>read</sub> &#247; <i>your measured</i> copy bandwidth (the datasheet bound on an H100 is 4.48&#160;ms; on a 4090, 14.9&#160;ms). Gate+up (234.9&#160;MB) reaches at least 85% of your copy bandwidth, while the 33.6&#160;MB output projection is visibly lower: the &#8220;kernels that cannot saturate HBM&#8221; effect from <b>Measured reality</b>. Achieved FLOP/s for the step is below 1% of your GEMM number. If any kernel reports more than your copy bandwidth, you are measuring the L2 cache, not HBM.</p>
-  </li>
-  <li>
-    <div class="ms-title">Sweep the roofline: from one token per pass to 8,192</div>
-    <p>Reuse the synthetic layers. For each shape, time <var>X</var>[<var>M</var>&#215;<var>k</var>]&#183;<var>W</var><sup>T</sup> for <var>M</var> = 1, 2, 4, &#8230;, 8,192. <var>M</var>&#160;=&#160;1 is decode at batch 1, <var>M</var>&#160;=&#160;<var>B</var> is batched decode, <var>M</var>&#160;=&#160;<var>n</var> is a prefill chunk: one kernel, three regimes (<b>Prefill and decode: the same layers, two different shapes</b>). Make two plots: time vs <var>M</var> (log-log), and achieved FLOP/s vs arithmetic intensity on a roofline drawn with your measured roofs, like Figure 11.4. Then do <b>The catch</b>: time decode attention for <var>B</var> sequences with <var>c</var> cached tokens each. Group the 32 query heads as [<var>B</var>, 8, 4, 128] so each K,V head is read once and serves 4 query heads, and sweep <var>B</var>.</p>
-    <pre><code>cyc = itertools.cycle(layers)                      <span class="c"># a different layer every call</span>
-<span class="k">for</span> name, (n_out, k) <span class="k">in</span> SHAPES.items():
-    <span class="k">for</span> M <span class="k">in</span> [<span class="n">2</span>**i <span class="k">for</span> i <span class="k">in</span> range(<span class="n">14</span>)]:
-        x = torch.randn(M, k, dtype=torch.bfloat16, device=<span class="s">"cuda"</span>)
-        t = time_cuda(<span class="k">lambda</span>: x @ next(cyc)[name].T)
-        flops, nbytes = <span class="n">2</span>*M*k*n_out, <span class="n">2</span>*(k*n_out + M*k + M*n_out)
-        rows.append((name, M, t, flops / t, flops / nbytes))
-
-<span class="k">def</span> <span class="f">decode_attention</span>(q, K, V): ...   <span class="c"># q [B,32,1,128]; K,V [B,8,c,128]; 2 matmuls + softmax</span></code></pre>
-    <p class="check">The time curve is flat (within ~30%) up to <var>M</var>&#160;&#8776;&#160;32&#8211;64, then turns linear. The knee, where the flat and linear asymptotes meet, lands within 2&#215; of ridge &#215; <var>b</var>/2 computed from your own roofs (about 295 on an H100 and 164 on a 4090 with datasheet roofs). Decode attention time grows linearly with <var>B</var> (constant time per sequence once <var>B</var>&#160;&#8805;&#160;8), and its achieved FLOP/s stays near 4 &#215; its achieved bandwidth: about <var>h</var>/<var>h</var><sub>kv</sub> FLOPs per byte, far under the compute roof, at every batch size.</p>
-  </li>
-  <li>
-    <div class="ms-title">The real model: TTFT, TPOT and MBU from your own loop</div>
-    <p>Load Llama&#160;3.1&#160;8B with <code>transformers</code> and write your own prefill-then-decode loop: one forward pass over the prompt, then single-token forward passes that hand the library's <code>past_key_values</code> back in, greedy argmax, one CUDA-event pair around every pass. Do not implement a KV cache; use the library's (<a href="12-kv-cache.html">Chapter 12</a> builds one). Measure three things. (a) Prefill time and MFU for prompts of 128 to 16,384 tokens. (b) TPOT at batch 1 for contexts of 256 to 32K, then fit TPOT = <var>a</var> + <var>b</var>&#183;<var>c</var> and turn the slope into bytes per cached token. (c) The same TPOT in plain eager mode and with the static-cache + <code>torch.compile(mode="reduce-overhead")</code> recipe from the transformers docs; optionally add <code>vllm bench latency --batch-size 1</code> as a reference engine. Report MBU exactly as <b>One decode step, byte by byte</b> defines it.</p>
-    <pre><code>model = AutoModelForCausalLM.from_pretrained(PATH, dtype=torch.bfloat16, device_map=<span class="s">"cuda"</span>)
-
-<span class="k">@torch.inference_mode</span>()
-<span class="k">def</span> <span class="f">generate_timed</span>(ids: torch.Tensor, n_out: int) -&gt; dict:
-    <span class="s">"""ids: [B, n] token IDs. Returns {"ttft": s, "itl": [s, ...], "tokens": [...]}.
-    The prefill pass must only compute logits for the last position."""</span>
-
-<span class="k">def</span> <span class="f">mbu</span>(tpot: float, ctx: int, m: Model, peak_bw: float) -&gt; float: ...</code></pre>
-    <p class="check">E2E = TTFT + (<var>n</var><sub>out</sub>&#160;&#8722;&#160;1)&#183;TPOT holds within 2%. Prefill MFU rises with prompt length and plateaus (expect roughly 40&#8211;70% on an H100 at <var>n</var>&#160;&#8805;&#160;2,000), and a 2,000-token prefill costs about as much as 5&#8211;20 compiled decode steps (the chapter says about 10). Eager MBU is far below compiled MBU, and a <code>torch.profiler</code> trace shows why: gaps between kernels. The compiled path (or vLLM) reaches 55&#8211;80% MBU; the chapter measured 68%. Your fitted slope, times the achieved bandwidth, gives 128&#160;KiB per cached token within 30%, or a multiple of it that you can explain.</p>
-  </li>
-  <li>
-    <div class="ms-title">Batching until memory says stop</div>
-    <p>Run <i>static</i> batches: <var>B</var> prompts of the same length <var>c</var> (random token IDs are fine; equal lengths need no padding), decoded together for 64 steps, for <var>B</var> = 1, 2, 4, &#8230; until it no longer fits. Use <var>c</var>&#160;=&#160;1,024 on 80&#160;GB, 512 on 24&#160;GB. Record the step time <var>T</var>(<var>B</var>), the aggregate throughput <var>B</var>/<var>T</var> and the per-user speed 1/<var>T</var>. Fit &#951;, MFU and <var>t</var><sub>fixed</sub> of the step-time model from <b>Batching: one weight read, many tokens</b> and plot your version of Figure 11.6: measured dots, fitted curve. All sequences start and stop together; swapping them in and out every step is continuous batching, which is <a href="15-serving.html">Chapter 15</a>'s job. Then audit <b>The VRAM budget</b>: measure the weights, the memory outside PyTorch (CUDA context, cuBLAS workspaces), the peak activations of a prefill step, and the KV. Predict the largest <var>B</var> that fits with <code>kv_tokens()</code>, then find the real OOM edge by binary search.</p>
-    <pre><code><span class="k">def</span> <span class="f">fit_step_model</span>(B: list[int], T: list[float], c: int) -&gt; tuple[float, float, float]:
-    <span class="s">"""Return (eta, mfu, t_fixed) that minimise the relative error of step_time()."""</span>
-
-free, total = torch.cuda.mem_get_info()           <span class="c"># what the driver sees</span>
-outside_torch = (total - free) - torch.cuda.memory_reserved()</code></pre>
-    <p class="check">The fitted model reproduces every measured <var>T</var>(<var>B</var>) within 10%. Step time grows less than 30% from <var>B</var>&#160;=&#160;1 to 16, and aggregate throughput at <var>B</var>&#160;=&#160;64 (or your largest <var>B</var> that fits) is at least 20&#215; that at <var>B</var>&#160;=&#160;1. Measured weights are 14.96&#160;GiB (within 1%). Your predicted OOM edge is within 10% of the real one. On an 80&#160;GB card, start vLLM with <code>gpu_memory_utilization=0.92</code> and <code>max_model_len=8192</code>: its <code>GPU KV cache size</code> and <code>Maximum concurrency</code> log lines agree with your predictor within 5% (the chapter's budget says about 453,000 tokens and 55&#215;).</p>
-  </li>
-  <li>
-    <div class="ms-title">Off the GPU: offload and cold starts</div>
-    <p><b>Offload.</b> Convert the model to GGUF and quantize it to Q4_K_M with llama.cpp's own tools, then read the exact bytes per layer from the file with the <code>gguf</code> package. Sweep the number of GPU layers with <code>llama-bench</code>. Calibrate two points (all layers on the CPU gives your effective DDR bandwidth; all on the GPU, your effective GPU bandwidth) and predict every point in between with the formula from <b>Layer offload in llama.cpp</b>. Plot it like Figure 11.9. Then load the BF16 model with <code>transformers</code> and <code>device_map="auto"</code> plus a <code>max_memory</code> limit that pushes about half the layers to the CPU. Accelerate then copies those weights to the GPU on every forward pass, which is exactly the &#8220;stream the missing weights for every token&#8221; strategy the chapter says never pays for decode. Predict its TPOT from your measured host-to-device bandwidth. <b>Cold start.</b> Time each hop from <b>Loading a model: cold starts</b> for the 16.06&#160;GB of safetensors: disk read with the page cache evicted, the same read warm, host to GPU from pageable and from pinned memory, <code>from_pretrained</code> end to end, and the compile warm-up from Milestone 4.</p>
-    <pre><code>python convert_hf_to_gguf.py models/llama-3.1-8b --outtype bf16 --outfile l8b-bf16.gguf
-./build/bin/llama-quantize l8b-bf16.gguf l8b-q4_k_m.gguf Q4_K_M
-./build/bin/llama-bench -m l8b-q4_k_m.gguf -ngl 0-33+3 -p 512 -n 128 -o json &gt; ngl.json</code></pre>
-    <p class="check">The intermediate <code>-ngl</code> points fall within 15% of your two-point prediction, and moving half the layers to the GPU buys less than 2&#215; even though the GPU is more than 10&#215; faster (Amdahl, as the 70B example showed). As layers leave the GPU, <code>pp512</code> falls by a much smaller factor than <code>tg128</code>, because prompt batches still have their weights shipped to the GPU and computed there (the <code>--op-offload</code> behaviour). The accelerate TPOT is within 25% of <var>W</var><sub>CPU</sub> &#247; your host-to-device bandwidth (plus the GPU part), and per CPU-resident byte it is slower than llama.cpp computing in place. In the cold-start ledger every hop is within 25% of bytes &#247; that link's measured bandwidth, and you can name the hop that dominates.</p>
-  </li>
+<p>Three numbers answer almost every question about running a model:</p>
+<ol>
+  <li><strong>The bytes of the weights.</strong> They tell you whether the model fits, and how fast it can write.</li>
+  <li><strong>The KV bytes per token.</strong> They tell you how much text and how many users fit.</li>
+  <li><strong>The FLOPs per second of the hardware.</strong> They tell you how fast prefill and large batches run.</li>
 </ol>
 
-<h3>Done when</h3>
-<ul class="checklist">
-  <li><code>pytest tests/test_predict.py</code> passes with at least 12 of this chapter's numbers, for an untied (Llama) and a tied (Qwen2.5) config.</li>
-  <li><code>bench/decode_step.py</code> prints the byte-by-byte table with measured time and MBU per kernel; the full synthetic step is within 15% of <var>W</var><sub>read</sub> &#247; your copy bandwidth.</li>
-  <li>The roofline plot uses your measured roofs, shows the decode, batched-decode and prefill points, and the measured knee is within 2&#215; of ridge &#215; <var>b</var>/2.</li>
-  <li>For the real model you report TTFT and MFU vs prompt length, TPOT and MBU vs context for eager and compiled paths, and the KV bytes per token recovered from the TPOT slope.</li>
-  <li>The batching fit matches every measured step within 10%, the trade-off plot is drawn from your data, and the OOM edge is predicted within 10%.</li>
-  <li>The <code>-ngl</code> sweep matches the offload formula within 15%, and the cold-start ledger names the slowest hop.</li>
-  <li><code>REPORT.md</code> has one row per claim in the table above: predicted, measured, ratio, and a one-line explanation for every ratio outside 0.6&#8211;1.0.</li>
-</ul>
+<p>The table shows some smaller options. “Fits” means the weights, plus the KV cache for one 8K-token sequence, plus about 2 GB of overhead. The speeds are upper limits for one user, so expect 60–80% of them.</p>
 
-<details class="deep-dive"><summary>Hints (open only when stuck)</summary>
+<div class="table-wrap">
+<table class="data">
+  <tr><th>Model</th><th>Format</th><th class="num">Weights</th><th class="num">KV at 8K</th><th>Smallest comfortable hardware</th><th class="num">Decode limit (tokens/s)</th></tr>
+  <tr><td>Llama 3.1 8B</td><td>4-bit (Q4_K_M)</td><td class="num">4.9 GB</td><td class="num">1 GiB</td><td>8 GB GPU, 16 GB Mac, or any modern CPU</td><td class="num">desktop CPU (DDR5): 19 · M5 Max: 125 · 4090: 205</td></tr>
+  <tr><td>Llama 3.1 8B</td><td>BF16</td><td class="num">16.1 GB</td><td class="num">1 GiB</td><td>one 24 GB GPU, or a 32 GB Mac</td><td class="num">4090: 67 · H100: 223</td></tr>
+  <tr><td>Qwen3-32B</td><td>4-bit</td><td class="num">≈ 20 GB</td><td class="num">2 GiB</td><td>one 32 GB GPU (24 GB with a short context)</td><td class="num">4090: 51 · 5090: 90</td></tr>
+  <tr><td>Llama 3.1 70B</td><td>4-bit (Q4_K_M)</td><td class="num">42.5 GB</td><td class="num">2.5 GiB</td><td>two 24 GB GPUs, or a 64 GB Mac (tight)</td><td class="num">2×4090 (layer split): 24 · M5 Max: 14</td></tr>
+</table>
+</div>
+
+<details class="deep-dive"><summary>Reference table: larger models and formats</summary>
+<div class="table-wrap">
+<table class="data">
+  <tr><th>Model</th><th>Format</th><th class="num">Weights</th><th class="num">KV at 8K</th><th>Smallest comfortable hardware</th><th class="num">Decode limit (tokens/s)</th></tr>
+  <tr><td>Qwen3-32B</td><td>BF16</td><td class="num">65.5 GB</td><td class="num">2 GiB</td><td>one 80 GB GPU; 96 GB+ Mac</td><td class="num">H100: 52</td></tr>
+  <tr><td>Llama 3.1 70B</td><td>FP8</td><td class="num">70.6 GB</td><td class="num">2.5 GiB</td><td>one H200 (an H100 leaves little room for KV)</td><td class="num">H200: 69</td></tr>
+  <tr><td>Llama 3.1 70B</td><td>BF16</td><td class="num">141 GB</td><td class="num">2.5 GiB</td><td>2×H200 or 4×H100 (TP); 256 GB Mac</td><td class="num">4×H100: 96 · M5 Ultra: 8.6</td></tr>
+  <tr><td>Llama 3.1 405B</td><td>FP8</td><td class="num">406 GB</td><td class="num">3.9 GiB</td><td>8×H100 (640 GB), TP = 8</td><td class="num">8×H100: ≈ 66</td></tr>
+  <tr><td>Llama 3.1 405B</td><td>4-bit</td><td class="num">≈ 245 GB</td><td class="num">3.9 GiB</td><td>M5 Ultra 512 GB</td><td class="num">≈ 5</td></tr>
+  <tr><td>gpt-oss-120b (MoE)</td><td>MXFP4 experts</td><td class="num">≈ 65 GB</td><td class="num">small</td><td>one 80 GB GPU; 96 GB+ Mac</td><td class="num">reads only ≈ 5 GB/token (<a href="07-mixture-of-experts.html">Ch. 7</a>)</td></tr>
+</table>
+</div>
+<p>Notes for this table and the one above it:</p>
 <ul>
-  <li><b>Timing.</b> Kernel launches are asynchronous, so <code>time.perf_counter()</code> without a synchronize measures the launch, not the work. Use CUDA events, warm up first (cuBLAS picks algorithms and the allocator grows on the first calls), and report the median.</li>
-  <li><b>Faster than HBM?</b> A 33.6&#160;MB matrix timed in a loop stays in L2 (50&#160;MB on an H100, 72&#160;MB on a 4090) and reports impossible bandwidth. Cycle through the 32 layers' copies so each call touches cold memory, as the real model does.</li>
-  <li><b>Counting bytes.</b> A copy of <var>N</var> bytes moves 2<var>N</var>. Write <code>x @ W.T</code> for weights stored as (out, in); calling <code>W.t().contiguous()</code> inside the timed region adds a full extra read and write of the matrix.</li>
-  <li><b>Prefill OOM in your own loop.</b> A plain forward computes logits for every position: <var>n</var> &#215; 128,256 values, which is 16.8&#160;GB in FP32 for 64 &#215; 512 prompt tokens. Recent transformers versions accept <code>logits_to_keep=1</code> (older ones call it <code>num_logits_to_keep</code>). That buffer is the &#8220;logits&#8221; line of the VRAM budget.</li>
-  <li><b>KV slope too steep?</b> Write down the bytes each step actually moves. A cache that appends with <code>torch.cat</code> copies the whole layer cache every step. An attention path that expands 8 KV heads to 32 (<code>repeat_kv</code> in the HF Llama code; its SDPA path does that whenever an explicit mask is passed) reads 4&#215; the bytes. A static cache may scan its whole preallocated length, so size <code>max_cache_len</code> to the context of each measurement point.</li>
-  <li><b>Compiled timings.</b> <code>mode="reduce-overhead"</code> captures CUDA graphs per input shape, so the first call at every new (<var>B</var>, cache length) recompiles. Warm up each shape before timing. Leave compile time out of TPOT and put it in the cold-start ledger.</li>
-  <li><b>Binary-searching OOM.</b> After catching <code>torch.cuda.OutOfMemoryError</code>, drop every reference and call <code>torch.cuda.empty_cache()</code>, or the next trial starts with a fragmented pool. The peak includes the prefill activations, so the edge depends on whether you prefill all <var>B</var> prompts in one pass or one at a time. State which.</li>
-  <li><b>Cold disk reads without root.</b> <code>os.posix_fadvise(fd, 0, 0, os.POSIX_FADV_DONTNEED)</code> on each shard evicts its clean pages from the page cache. If your &#8220;cold&#8221; read runs at 20+&#160;GB/s, it was not cold.</li>
-  <li><b>llama-bench.</b> <code>-ngl</code> counts the output layer too, so 33 means everything for a 32-layer model. Set <code>-t</code> to your physical core count; the CPU side is bandwidth-bound, and extra threads only add noise.</li>
+  <li>The limits count the weights read per token, without the embedding table. They ignore KV reads and communication.</li>
+  <li>Entries with several GPUs assume tensor parallelism, so the bandwidths add. The layer split is the exception.</li>
+  <li>KV sizes are for 8,192 tokens in BF16. Per token that is 128 KiB (8B), 256 KiB (Qwen3-32B), 320 KiB (70B) and 504 KiB (405B).</li>
 </ul>
 </details>
 
-<h3>Stretch goals</h3>
+<aside class="callout key"><div class="callout-title">The whole chapter in seven lines</div>
 <ul>
-  <li><b>Two GPUs.</b> Rent a 2-GPU box and run vLLM with <code>--tensor-parallel-size 2</code> and then <code>--pipeline-parallel-size 2</code> at batch 1 and batch 32. Add 2 all-reduces per layer to your predictor, fit their latency, and check <b>One model, many GPUs</b>: TP speeds up batch-1 decode by 1.5&#8211;2&#215;, PP does not, and PP's aggregate throughput rises once several sequences are in flight.</li>
-  <li><b>The edge.</b> Run the Milestone 6 llama.cpp sweep on a laptop, a Mac or a single-board computer, and add your rows (bandwidth, bound, measured, MBU) to the calibration table in <b>The decode speed limit</b>. Then run Qwen2.5-0.5B on your big GPU and watch MBU collapse, the &#8220;small models on very fast GPUs&#8221; effect.</li>
-  <li><b>Precision moves the speed, not the knee.</b> Repeat the Milestone 3 sweep with an FP8 library GEMM (for example <code>torch._scaled_mm</code> on Hopper or Ada) and, if you can, a W4A16 kernel from a quantization library. Check that FP8 halves the step time but keeps <var>B</var>* near 295, while W4A16 moves it to about 74 (<b>The roofline, applied to LLMs</b>; the formats are <a href="13-quantization.html">Chapter 13</a>'s).</li>
-  <li><b>A planner.</b> Wrap <code>predict.py</code> and <code>machine.json</code> in a <code>speedlimit plan --model ... --gpu ...</code> CLI that reproduces every row of <b>What hardware do I need?</b>. Then predict a model you have never run (say Qwen3-32B at 4 bits), run it, and score your prediction.</li>
-</ul>
+  <li>Prefill reads the whole prompt in one pass. Decode writes one token per pass.</li>
+  <li>Prefill is limited by compute. Decode is limited by memory speed, because every new token needs almost all the weights again.</li>
+  <li>Decode speed is at most the memory bandwidth divided by the bytes read per token. Expect 60–80% of that.</li>
+  <li>TTFT is the wait for the first token. TPOT is the gap between the tokens after it.</li>
+  <li>Batching shares each read of the weights. The total speed goes up, and the speed per user goes down.</li>
+  <li>GPU memory must hold the weights, the KV cache, and some working space. The KV cache decides how many users fit.</li>
+  <li>If a model does not fit, first make it smaller, then look for more fast memory. The slowest memory in use mostly sets the speed.</li>
+</ul></aside>
 </section>
 
 <section>
-<h2>Further reading</h2>
+<h2 id="check-yourself">Check yourself</h2>
+<p>Try to answer in your own words before you open each one.</p>
+<details class="deep-dive quiz"><summary>1. Prefill and decode use the same weights. Why is prefill limited by compute, and decode by memory speed?</summary>
+<p>In prefill, many tokens share each read of the weights, so there is a lot of math for every byte. In decode, the weights are read again for a single new token. The math is finished quickly, and then the GPU waits for the next bytes.</p></details>
+<details class="deep-dive quiz"><summary>2. A model reads 10 GB per token. Your GPU has a memory bandwidth of 1,000 GB per second. How fast can it write for one user?</summary>
+<p>At most 1,000 ÷ 10 = 100 tokens per second. Real systems usually reach 60–80% of the limit, so expect about 60 to 80 tokens per second.</p></details>
+<details class="deep-dive quiz"><summary>3. You swap your GPU for one with twice the FLOPs but the same memory bandwidth. What changes for a single user?</summary>
+<p>The prompt is read faster, so the time to first token goes down. The answer is written at almost the same speed as before, because decode waits for memory and not for math.</p></details>
+<details class="deep-dive quiz"><summary>4. Why can a server handle 64 users at once without making each one 64 times slower?</summary>
+<p>All users need the same weights, so one read of the weights serves the whole batch. Each step gets only somewhat longer, mostly because it also reads the KV cache of every user. In this chapter’s example, the speed per user falls from about 156 to about 102 tokens per second.</p></details>
+<details class="deep-dive quiz"><summary>5. The weights of a model fit on your GPU with 1 GB to spare. Why is that still a problem?</summary>
+<p>The KV cache, the activations and the GPU software need memory too. With so little left, you can hold only a short text for one user, or the model may not start at all.</p></details>
+<details class="deep-dive quiz"><summary>6. You move half of a model from the CPU to a GPU that is 10 times faster. Why is the whole model not even 2 times faster?</summary>
+<p>The two halves run one after the other. The half on the CPU still takes as long as before, and that alone is half of the old time. So the total can never drop below half.</p></details>
+</section>
+
+<!--task:11-->
+<section class="build">
+<h2 id="build-it"><span class="build-tag">Build it</span>Write eight stories at the same time</h2>
+<p>A storm, an old inn, and a knock at the door. Eight different guests come in, and a small model writes a story for each of them. You run the two phases from this chapter by hand, prefill and decode, with a stopwatch on each.</p>
+<p>Writing the stories one by one is slow. Then one idea from the chapter makes your computer write several times more words per second. It needs no better computer and no smaller model.</p>
+<img class="task-img" src="tasks/img/11-1.png" alt="Two bar charts, all stories together get many more tokens per second in a large batch, while each single story gets fewer" loading="lazy">
+<div class="build-meta">
+  <span><b>Time</b>about 45 minutes</span>
+  <span><b>Needs</b>any laptop, <code>torch</code>, <code>transformers</code>, <code>matplotlib</code>, and a 720 MB model download</span>
+  <span><b>You get</b>eight little stories, and a speed test of your own computer</span>
+</div>
+<p><a class="btn primary task-get" href="tasks/11-eight-stories.ipynb" download>Get the notebook</a> <a class="btn task-get" href="tasks/11-eight-stories-solution.ipynb" download>Solved version</a></p>
+<p class="small muted">First time with a notebook? <a href="index.html#notebooks">Here is how to open one.</a></p>
+<ol class="milestones">
+<li>
+<div class="ms-title">Read the story so far</div>
+<p>We use SmolLM2-360M, a small base model. It is built like Llama, and its weights take about 1.4 GB in float32. It only continues text, so we give it the start of a story.</p>
+<p>First comes prefill: the model reads the whole prompt in one pass and fills the KV cache. It gives back <code>scores</code>, one number for every possible next token. For now, the cache is just a box that remembers. Chapter 12 opens it.</p>
+<pre><code><span class="k">import</span> textwrap
+<span class="k">import</span> time
+<span class="k">from</span> statistics <span class="k">import</span> median
+<span class="k">import</span> torch
+<span class="k">import</span> matplotlib.pyplot <span class="k">as</span> plt
+<span class="k">from</span> transformers <span class="k">import</span> AutoTokenizer, AutoModelForCausalLM, DynamicCache
+
+name = <span class="s">"HuggingFaceTB/SmolLM2-360M"</span>
+tok = AutoTokenizer.from_pretrained(name)
+model = AutoModelForCausalLM.from_pretrained(name, dtype=torch.float32)
+torch.set_grad_enabled(<span class="k">False</span>)       <span class="c"># we only write, we do not train</span>
+
+start = <span class="s">"""The Lantern was the last inn before the mountain. It had nine
+rooms, one fireplace, and a cook named Marta who never smiled. Every winter
+the snow closed the road, and every winter the same people sat at the same
+tables and told the same old stories. But one night was different. A storm
+came down from the mountain, so loud that nobody could sleep. The guests sat
+close to the fire and drank hot soup. Old Tomas played the violin. Marta
+counted the candles, because there were only seven left. The wind pulled at
+the windows, and the lamp above the door went out. Then somebody knocked,
+three times, slowly. Everybody stopped talking. Who walks over a mountain in
+a storm? Marta put down the candles, took the big iron key, and opened the
+door. Snow blew into the room. When it settled, they saw who it was. In the
+doorway stood a"""</span>.replace(<span class="s">"\n"</span>, <span class="s">" "</span>)
+
+<span class="k">def</span> <span class="f">forward</span>(ids, cache):
+    <span class="c"># inputs 2 and 3 stay empty (None), input 4 is the cache,</span>
+    <span class="c"># and the model adds to the cache by itself</span>
+    <span class="k">return</span> model(ids, <span class="k">None</span>, <span class="k">None</span>, cache).logits[:, -<span class="n">1</span>]
+
+prompt = tok(start + <span class="s">" dragon"</span>, return_tensors=<span class="s">"pt"</span>).input_ids
+forward(prompt, DynamicCache())     <span class="c"># a warm-up, so the stopwatch is fair</span>
+
+cache = DynamicCache()              <span class="c"># an empty KV cache</span>
+begin = time.perf_counter()
+scores = ...  <span class="c"># prefill: one pass for the whole prompt</span>
+read_time = time.perf_counter() - begin
+
+print(<span class="s">"tokens in the prompt:"</span>, prompt.shape[<span class="n">1</span>])
+print(<span class="s">f"</span><span class="s">time to read them:    </span>{<span class="n">1000</span> * read_time:<span class="s">.0f</span>}<span class="s"> ms</span><span class="s">"</span>)</code></pre>
+<details class="deep-dive task-solution"><summary>Show the solution</summary>
+<pre><code><span class="k">import</span> textwrap
+<span class="k">import</span> time
+<span class="k">from</span> statistics <span class="k">import</span> median
+<span class="k">import</span> torch
+<span class="k">import</span> matplotlib.pyplot <span class="k">as</span> plt
+<span class="k">from</span> transformers <span class="k">import</span> AutoTokenizer, AutoModelForCausalLM, DynamicCache
+
+name = <span class="s">"HuggingFaceTB/SmolLM2-360M"</span>
+tok = AutoTokenizer.from_pretrained(name)
+model = AutoModelForCausalLM.from_pretrained(name, dtype=torch.float32)
+torch.set_grad_enabled(<span class="k">False</span>)       <span class="c"># we only write, we do not train</span>
+
+start = <span class="s">"""The Lantern was the last inn before the mountain. It had nine
+rooms, one fireplace, and a cook named Marta who never smiled. Every winter
+the snow closed the road, and every winter the same people sat at the same
+tables and told the same old stories. But one night was different. A storm
+came down from the mountain, so loud that nobody could sleep. The guests sat
+close to the fire and drank hot soup. Old Tomas played the violin. Marta
+counted the candles, because there were only seven left. The wind pulled at
+the windows, and the lamp above the door went out. Then somebody knocked,
+three times, slowly. Everybody stopped talking. Who walks over a mountain in
+a storm? Marta put down the candles, took the big iron key, and opened the
+door. Snow blew into the room. When it settled, they saw who it was. In the
+doorway stood a"""</span>.replace(<span class="s">"\n"</span>, <span class="s">" "</span>)
+
+<span class="k">def</span> <span class="f">forward</span>(ids, cache):
+    <span class="c"># inputs 2 and 3 stay empty (None), input 4 is the cache,</span>
+    <span class="c"># and the model adds to the cache by itself</span>
+    <span class="k">return</span> model(ids, <span class="k">None</span>, <span class="k">None</span>, cache).logits[:, -<span class="n">1</span>]
+
+prompt = tok(start + <span class="s">" dragon"</span>, return_tensors=<span class="s">"pt"</span>).input_ids
+forward(prompt, DynamicCache())     <span class="c"># a warm-up, so the stopwatch is fair</span>
+
+cache = DynamicCache()              <span class="c"># an empty KV cache</span>
+begin = time.perf_counter()
+scores = forward(prompt, cache)  <span class="c"># prefill: one pass for the whole prompt</span>
+read_time = time.perf_counter() - begin
+
+print(<span class="s">"tokens in the prompt:"</span>, prompt.shape[<span class="n">1</span>])
+print(<span class="s">f"</span><span class="s">time to read them:    </span>{<span class="n">1000</span> * read_time:<span class="s">.0f</span>}<span class="s"> ms</span><span class="s">"</span>)</code></pre>
+</details>
+<div class="task-see"><b>You should see</b>
+<pre class="task-out">tokens in the prompt: 186
+time to read them:    122 ms</pre>
+<p>Remember the time. You will need it in a moment.</p>
+</div>
+</li>
+<li>
+<div class="ms-title">Write what happens next</div>
+<p>Now decode: one token per pass. The function <code>pick</code> chooses the next token at random, but likely tokens win more often. <a href="14-sampling.html">Chapter 14</a> explains this.</p>
+<p>The cache already remembers the story so far. So what is the only thing the model still has to read? Before you run it, guess: how much faster is one token than the whole prompt?</p>
+<pre><code><span class="k">def</span> <span class="f">pick</span>(scores, temperature=<span class="n">0.7</span>):
+    probs = (scores / temperature).softmax(-<span class="n">1</span>)
+    <span class="k">return</span> torch.multinomial(probs, <span class="n">1</span>)     <span class="c"># roll the dice, once per story</span>
+
+<span class="k">def</span> <span class="f">write</span>(prompt, n=<span class="n">60</span>):
+    cache = DynamicCache()
+    scores = forward(prompt, cache)
+    story, times = [], []
+    <span class="k">for</span> i <span class="k">in</span> range(n):
+        new = pick(scores)
+        story.append(new)
+        begin = time.perf_counter()
+        scores = ...  <span class="c"># decode: what goes in now?</span>
+        times.append(time.perf_counter() - begin)
+    <span class="k">return</span> torch.cat(story, dim=<span class="n">1</span>), median(times)
+
+<span class="k">def</span> <span class="f">show</span>(guest, story):
+    text = tok.decode(story).replace(<span class="s">"\n"</span>, <span class="s">" "</span>)
+    print(textwrap.fill(<span class="s">f"</span><span class="s">A </span>{guest}{text}<span class="s"> ...</span><span class="s">"</span>, <span class="n">76</span>) + <span class="s">"\n"</span>)
+
+torch.manual_seed(<span class="n">0</span>)
+story, step_time = write(prompt)
+show(<span class="s">"dragon"</span>, story[<span class="n">0</span>])
+print(<span class="s">f"</span><span class="s">time to write one token: </span>{<span class="n">1000</span> * step_time:<span class="s">.0f</span>}<span class="s"> ms</span><span class="s">"</span>)
+print(<span class="s">f"</span><span class="s">Reading </span>{prompt.shape[<span class="n">1</span>]}<span class="s"> tokens took as long as</span><span class="s">"</span>,
+      <span class="s">f"</span><span class="s">writing </span>{read_time / step_time:<span class="s">.0f</span>}<span class="s">.</span><span class="s">"</span>)</code></pre>
+<details class="deep-dive task-solution"><summary>Show the solution</summary>
+<pre><code><span class="k">def</span> <span class="f">pick</span>(scores, temperature=<span class="n">0.7</span>):
+    probs = (scores / temperature).softmax(-<span class="n">1</span>)
+    <span class="k">return</span> torch.multinomial(probs, <span class="n">1</span>)     <span class="c"># roll the dice, once per story</span>
+
+<span class="k">def</span> <span class="f">write</span>(prompt, n=<span class="n">60</span>):
+    cache = DynamicCache()
+    scores = forward(prompt, cache)
+    story, times = [], []
+    <span class="k">for</span> i <span class="k">in</span> range(n):
+        new = pick(scores)
+        story.append(new)
+        begin = time.perf_counter()
+        scores = forward(new, cache)  <span class="c"># decode: what goes in now?</span>
+        times.append(time.perf_counter() - begin)
+    <span class="k">return</span> torch.cat(story, dim=<span class="n">1</span>), median(times)
+
+<span class="k">def</span> <span class="f">show</span>(guest, story):
+    text = tok.decode(story).replace(<span class="s">"\n"</span>, <span class="s">" "</span>)
+    print(textwrap.fill(<span class="s">f"</span><span class="s">A </span>{guest}{text}<span class="s"> ...</span><span class="s">"</span>, <span class="n">76</span>) + <span class="s">"\n"</span>)
+
+torch.manual_seed(<span class="n">0</span>)
+story, step_time = write(prompt)
+show(<span class="s">"dragon"</span>, story[<span class="n">0</span>])
+print(<span class="s">f"</span><span class="s">time to write one token: </span>{<span class="n">1000</span> * step_time:<span class="s">.0f</span>}<span class="s"> ms</span><span class="s">"</span>)
+print(<span class="s">f"</span><span class="s">Reading </span>{prompt.shape[<span class="n">1</span>]}<span class="s"> tokens took as long as</span><span class="s">"</span>,
+      <span class="s">f"</span><span class="s">writing </span>{read_time / step_time:<span class="s">.0f</span>}<span class="s">.</span><span class="s">"</span>)</code></pre>
+</details>
+<div class="task-see"><b>You should see</b>
+<pre class="task-out">A dragon. It was the most beautiful dragon she had ever seen. It was so
+proud that it would not let any of the guests leave. It wanted to eat the
+golden bowl that sat on a special table. When Marta opened the bowl, the
+gold disappeared. It was not gold. It was the ...
+
+time to write one token: 16 ms
+Reading 186 tokens took as long as writing 8.</pre>
+<p>Surprise: reading is much faster than writing, token for token. The model and the weights are the same in both phases. But prefill uses each weight for 186 tokens in one pass. Decode goes through all 1.4 GB for a single token.</p>
+</div>
+</li>
+<li>
+<div class="ms-title">Eight guests, one after the other</div>
+<p>Now eight guests knock. Write one story for each, one after the other. Each story has 60 tokens. While you wait, count: how often does your computer go through all the weights?</p>
+<pre><code>guests = [<span class="s">"dragon"</span>, <span class="s">"robot"</span>, <span class="s">"ghost"</span>, <span class="s">"king"</span>,
+          <span class="s">"bear"</span>, <span class="s">"pirate"</span>, <span class="s">"witch"</span>, <span class="s">"penguin"</span>]
+prompts = [tok(<span class="s">f"</span>{start}<span class="s"> </span>{guest}<span class="s">"</span>, return_tensors=<span class="s">"pt"</span>).input_ids
+           <span class="k">for</span> guest <span class="k">in</span> guests]
+
+begin = time.perf_counter()
+<span class="k">for</span> guest, prompt <span class="k">in</span> zip(guests, prompts):
+    write(prompt)
+    print(<span class="s">f"</span>{guest:<span class="s">8</span>}<span class="s"> ready after </span>{time.perf_counter() - begin:<span class="s">4.1f</span>}<span class="s"> s</span><span class="s">"</span>)</code></pre>
+<div class="task-see"><b>You should see</b>
+<pre class="task-out">dragon   ready after  1.1 s
+robot    ready after  2.2 s
+ghost    ready after  3.3 s
+king     ready after  4.4 s
+bear     ready after  5.5 s
+pirate   ready after  6.6 s
+witch    ready after  7.7 s
+penguin  ready after  8.8 s</pre>
+<p>The poor penguin waits for seven other stories. And to write these 480 tokens, the computer went through all the weights almost 500 times. It is the book from this chapter, read again for every single word.</p>
+</div>
+</li>
+<li>
+<div class="ms-title">All eight at once</div>
+<p>The eight stories do not need each other. So let them share each reading of the weights. This is batching: one weight read, many tokens.</p>
+<p>You do not have to change <code>write</code> at all. Just give it a table with eight rows instead of one. All rows must have the same length. That works here, because each guest is exactly one token. Which shape do you expect?</p>
+<pre><code>batch = ...  <span class="c"># stack the eight prompts with torch.cat</span>
+print(<span class="s">"shape of the batch:"</span>, list(batch.shape))
+
+torch.manual_seed(<span class="n">12</span>)
+begin = time.perf_counter()
+stories, step_time = write(batch)
+print(<span class="s">f"</span><span class="s">all eight ready after </span>{time.perf_counter() - begin:<span class="s">.1f</span>}<span class="s"> s\n</span><span class="s">"</span>)
+
+<span class="k">for</span> guest, story <span class="k">in</span> zip(guests, stories):
+    show(guest, story)</code></pre>
+<details class="deep-dive task-solution"><summary>Show the solution</summary>
+<pre><code>batch = torch.cat(prompts)  <span class="c"># stack the eight prompts with torch.cat</span>
+print(<span class="s">"shape of the batch:"</span>, list(batch.shape))
+
+torch.manual_seed(<span class="n">12</span>)
+begin = time.perf_counter()
+stories, step_time = write(batch)
+print(<span class="s">f"</span><span class="s">all eight ready after </span>{time.perf_counter() - begin:<span class="s">.1f</span>}<span class="s"> s\n</span><span class="s">"</span>)
+
+<span class="k">for</span> guest, story <span class="k">in</span> zip(guests, stories):
+    show(guest, story)</code></pre>
+</details>
+<div class="task-see"><b>You should see</b>
+<pre class="task-out">shape of the batch: [8, 186]
+all eight ready after 3.6 s
+
+A dragon with a tail made of ice. The dragon saw them and gave them a big
+kiss. They looked at each other, and then the dragon rolled on the snow.
+Everybody who had seen the dragon laughed. The next day they left the
+mountain, but nobody had told them what had happened. (The ...
+
+A robot. The robot was the other guest. He said, “Welcome. I am the Robot.”
+“Robot,” Marta said, “what are you?”  “I am a robot,” said the robot. “I am
+the robot who opened the door.”  “Who ...
+
+A ghostly man with a broom. Marta told the story of the giant who had worked
+hard all year to build a mountain. One day he was killed by a mugger in the
+middle of the night. The giant was buried in the rock; the mugger went free.
+But the carving of the ...
+
+A kingly man with a big wooden beard and a long black cloak. “What are you
+doing here?” he asked. “We were on our way to the Inn on the Mountain,” said
+Marta. Then he smiled and invited them into his room. The king was Joffre.
+After a while ...
+
+A bear. It looked at them, wide-eyed, with its black eyes and brown mouth,
+and said, "I want to eat you." The bear stood over them for a long time,
+staring and crying, then it left. All the guests were scared. Marta picked
+up the kettle, and ...
+
+A pirate. The pirate looked at them with his big, scary eyes. Then he said,
+"Welcome to the mountain. I have a very good job here." Marta said, "No,
+thank you. I prefer to stay with my friends." "Very well," said the pirate.
+"I have ...
+
+A witch who said, “I can’t bear it any longer. I’m hungry. I’m cold. I’m
+short a pair of shoes.” Then she walked into the room. “You stay,” she said,
+and went back to her cave. The men got up and went home ...
+
+A penguin. It didn’t seem so big, but its head was a little bigger than a
+man’s. The penguin’s legs were covered with feathers. The men came running
+out, afraid, and they hid in the corner. Marta’s father picked up a book and
+a lot of ...</pre>
+<p>The same model on the same computer wrote the same number of tokens, in much less time. It went through the weights only 61 times: once to read, and 60 times to write.</p>
+<p>The dice may give you other stories than ours. The model is small, so do not expect too much logic.</p>
+</div>
+</li>
+<li>
+<div class="ms-title">How far does it go?</div>
+<p>Which batch size is best on your computer? Try five sizes. In every step, each story gets one new token. So how many tokens does one step write?</p>
+<pre><code>sizes = [<span class="n">1</span>, <span class="n">2</span>, <span class="n">4</span>, <span class="n">8</span>, <span class="n">16</span>]
+total, each = [], []
+<span class="k">for</span> size <span class="k">in</span> sizes:
+    stories, step_time = write(prompt.repeat(size, <span class="n">1</span>), n=<span class="n">30</span>)
+    speed = ...  <span class="c"># new tokens per second, all stories together</span>
+    total.append(speed)
+    each.append(speed / size)
+    print(<span class="s">f"</span><span class="s">batch </span>{size:<span class="s">2</span>}<span class="s">: </span>{<span class="n">1000</span> * step_time:<span class="s">3.0f</span>}<span class="s"> ms per step</span><span class="s">"</span>)
+
+fig, ax = plt.subplots(<span class="n">1</span>, <span class="n">2</span>, figsize=(<span class="n">8</span>, <span class="n">3.5</span>))
+ax[<span class="n">0</span>].bar([str(s) <span class="k">for</span> s <span class="k">in</span> sizes], total, color=<span class="s">"#2f9e6e"</span>)
+ax[<span class="n">0</span>].set_title(<span class="s">"All stories together"</span>)
+ax[<span class="n">1</span>].bar([str(s) <span class="k">for</span> s <span class="k">in</span> sizes], each, color=<span class="s">"#2f6fde"</span>)
+ax[<span class="n">1</span>].set_title(<span class="s">"Each single story"</span>)
+<span class="k">for</span> a <span class="k">in</span> ax:
+    a.set_xlabel(<span class="s">"stories at the same time"</span>)
+    a.set_ylabel(<span class="s">"tokens per second"</span>)
+plt.tight_layout()
+plt.show()</code></pre>
+<details class="deep-dive task-solution"><summary>Show the solution</summary>
+<pre><code>sizes = [<span class="n">1</span>, <span class="n">2</span>, <span class="n">4</span>, <span class="n">8</span>, <span class="n">16</span>]
+total, each = [], []
+<span class="k">for</span> size <span class="k">in</span> sizes:
+    stories, step_time = write(prompt.repeat(size, <span class="n">1</span>), n=<span class="n">30</span>)
+    speed = size / step_time  <span class="c"># new tokens per second, all stories together</span>
+    total.append(speed)
+    each.append(speed / size)
+    print(<span class="s">f"</span><span class="s">batch </span>{size:<span class="s">2</span>}<span class="s">: </span>{<span class="n">1000</span> * step_time:<span class="s">3.0f</span>}<span class="s"> ms per step</span><span class="s">"</span>)
+
+fig, ax = plt.subplots(<span class="n">1</span>, <span class="n">2</span>, figsize=(<span class="n">8</span>, <span class="n">3.5</span>))
+ax[<span class="n">0</span>].bar([str(s) <span class="k">for</span> s <span class="k">in</span> sizes], total, color=<span class="s">"#2f9e6e"</span>)
+ax[<span class="n">0</span>].set_title(<span class="s">"All stories together"</span>)
+ax[<span class="n">1</span>].bar([str(s) <span class="k">for</span> s <span class="k">in</span> sizes], each, color=<span class="s">"#2f6fde"</span>)
+ax[<span class="n">1</span>].set_title(<span class="s">"Each single story"</span>)
+<span class="k">for</span> a <span class="k">in</span> ax:
+    a.set_xlabel(<span class="s">"stories at the same time"</span>)
+    a.set_ylabel(<span class="s">"tokens per second"</span>)
+plt.tight_layout()
+plt.show()</code></pre>
+</details>
+<div class="task-see"><b>You should see</b>
+<pre class="task-out">batch  1:  16 ms per step
+batch  2:  38 ms per step
+batch  4:  39 ms per step
+batch  8:  41 ms per step
+batch 16:  59 ms per step</pre>
+<img class="task-img" src="tasks/img/11-2.png" alt="Two bar charts, the total speed grows strongly from batch 2 to batch 16, the speed of each single story falls after batch 1 and then changes only a little" loading="lazy">
+<p>Look at the steps from batch 2 to batch 16. A step takes a bit longer, but it writes eight times more tokens. That is why the green bars climb. The blue bars show the price: each single story grows more slowly than it would alone.</p>
+<p>One thing looks strange. On our laptop, batch 2 writes fewer tokens per second than batch 1. The math library has a special, faster routine for a single row. From two rows on, it uses another one. Your computer may behave differently here.</p>
+</div>
+</li>
+</ol>
+<h3>Play with it</h3>
+<ul><li><strong>Invite your own guests.</strong> Change the list of guests. Each one must be a single token, like “teacher” or “vampire”. Check with <code>tok.tokenize(" hedgehog")</code>: this one has two.</li><li><strong>Write your own beginning.</strong> Replace the text with the start of your own story. Let it end just before the guest is named.</li><li><strong>Eight times the penguin.</strong> Use <code>batch = prompts[7].repeat(8, 1)</code>. You get eight different stories about the same guest.</li><li><strong>Change the dice.</strong> Set <code>temperature</code> to 0.1, and later to 1.5. One makes the model repeat itself, the other makes it talk nonsense.</li><li><strong>Find the limit.</strong> Add 32 and 64 to <code>sizes</code>. When does the total stop growing on your computer?</li></ul>
+<p>You measured both phases yourself, and you saw why LLM servers put many users into one batch: they all share each reading of the weights. One waste is left. All eight prompts begin with the same story, and the model read it eight times. The task in <a href="12-kv-cache.html#build-it">Chapter 12</a> shows how to read a text only once.</p>
+<p class="small muted">Want something much bigger? The <a href="advanced-projects.html#adv-11">advanced project</a> for this chapter takes days, not an hour.</p>
+</section>
+<!--/task:11-->
+
+<section>
+<h2 id="further-reading">Further reading</h2>
 <ul>
   <li>kipply, <a href="https://kipply.github.io/blog/transformer-inference-arithmetic/">Transformer Inference Arithmetic</a> (2022): the classic derivation of memory-bound decoding and the critical batch size.</li>
   <li>Databricks, <a href="https://www.databricks.com/blog/llm-inference-performance-engineering-best-practices">LLM Inference Performance Engineering: Best Practices</a>: TTFT, TPOT and model bandwidth utilization (MBU).</li>
@@ -1378,7 +1847,6 @@ outside_torch = (total - free) - torch.cuda.memory_reserved()</code></pre>
   <li>ETH Z&#252;rich and NVIDIA, <a href="https://arxiv.org/html/2607.16100">Every &#956;s Matters: Near Speed-of-Light Latency in GPU Collectives</a> (2026): why small all-reduces dominate tensor-parallel decode.</li>
 </ul>
 </section>
-
 <footer id="chapter-nav"></footer>
 </main>
 </div>

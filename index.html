@@ -27,6 +27,15 @@
   #home .toc a:hover .num { color: var(--embed); }
   #home .toc .t { font-family: var(--sans); font-weight: 750; font-size: 18px; }
   #home .toc .d { font-size: 15.5px; color: var(--muted); line-height: 1.5; }
+  #home .gallery { display: grid; grid-template-columns: repeat(3, 1fr); gap: 14px; }
+  @media (max-width: 760px) { #home .gallery { grid-template-columns: repeat(2, 1fr); } }
+  #home .gallery a { display: flex; flex-direction: column; background: #fff; border: 1px solid var(--line); border-radius: var(--radius); overflow: hidden; text-decoration: none; color: var(--ink); transition: border-color .15s, transform .15s; }
+  #home .gallery a:hover { border-color: var(--ink-2); transform: translateY(-1px); }
+  #home .gallery img { width: 100%; height: 170px; object-fit: contain; padding: 10px; background: #fff; }
+  #home .gallery span { font-family: var(--sans); font-size: 14.5px; font-weight: 650; line-height: 1.35; padding: 10px 14px 12px; border-top: 1px solid var(--line); }
+  #home .gallery small { display: block; font-weight: 400; color: var(--muted); font-size: 12.5px; }
+  #home .toc a.proj { border-style: dashed; }
+  #home .toc a.proj .num { font-size: 12px; line-height: 1.25; color: var(--embed); padding-top: 4px; }
   #home .legend { display: flex; flex-wrap: wrap; gap: 8px 16px; font-family: var(--sans); font-size: 14px; margin: 10px auto 24px; }
   #home .legend span { display: inline-flex; align-items: center; gap: 6px; }
   #home .legend i { width: 14px; height: 14px; border-radius: 3px; display: inline-block; }
@@ -40,7 +49,7 @@
 <header class="chapter-head">
   <div class="kicker">A long-form, illustrated guide</div>
   <h1>How LLMs Really Work</h1>
-  <p class="lede">From machine-learning basics, floating-point bits and GPU memory to attention, training, reasoning, quantization and serving. One idea at a time, down to the bytes and FLOPs.</p>
+  <p class="lede">What happens inside ChatGPT, Claude or Llama when you send a message? This book explains it in plain English, one idea at a time.</p>
 </header>
 
 <figure class="hero wide">
@@ -88,15 +97,24 @@
 
 <section>
 <h2>What this is</h2>
-<p>This is a book-length blog that explains large language models completely: what they compute, how they are trained, and exactly what happens on the hardware when you send a prompt. It assumes you program in Python and know how computers work at a low level (caches, memory hierarchy, virtual memory, SIMD, floating point), but nothing about machine learning and only rusty high-school math. A six-chapter Primer teaches those basics before Chapter 1.</p>
-<p>Every chapter follows the same pattern: the problem first, then the idea in plain words, then the exact mechanics with tensor shapes, then the low-level reality in bytes, FLOPs and bandwidth, with real numbers from real models and GPUs. Diagrams are interactive: step through animations with <kbd>&#8592;</kbd> <kbd>&#8594;</kbd> or the Play button, and turn the knobs in the widgets.</p>
+<p>This is a book-length blog about large language models (LLMs). It explains what they compute, how they are trained, and what the hardware does when you send a prompt.</p>
+<p>You should be able to read simple Python. You do not need to know any machine learning. If your school math is rusty, the first six chapters (the Primer) bring it back.</p>
 
-<div class="callout key"><div class="callout-title">How to read it</div>
-<p>Read in order from your starting point. Each concept is explained in exactly one chapter and linked from everywhere else, so later chapters build on earlier ones without repeating them.</p>
+<h3>Every chapter works the same way</h3>
 <ul>
-  <li><strong>New to machine learning, or rusty on the math:</strong> start with the <a href="p1-machine-learning.html">Primer</a> (P1&#8211;P6). Each primer chapter is self-contained and ends with a small Build it that runs on a CPU.</li>
-  <li><strong>Already know ML basics, gradient descent, probability and PyTorch:</strong> start at <a href="01-big-picture.html">Chapter 1</a> and dip into the Primer through the links when you need to.</li>
-  <li><strong>In a hurry:</strong> Chapters 1, 5, 6, 11 and 12 are the core of "how inference works"; Chapter 16 ties everything together and ends with a cheat sheet, glossary and self-test.</li>
+  <li><strong>The main text</strong> explains the ideas in simple words, with small examples. Read this part from top to bottom.</li>
+  <li><strong>“Go deeper” boxes</strong> hold the exact math, the hardware details and the numbers from real models. They are closed at first, and you can skip all of them.</li>
+  <li><strong>Figures</strong> move. Step through them with <kbd>&#8592;</kbd> <kbd>&#8594;</kbd> or the Play button, and try the knobs in the widgets.</li>
+  <li><strong>“Check yourself”</strong> has a few questions to see what stayed with you.</li>
+  <li><strong>“Build it”</strong> is a small, fun task. You make something you can see and play with, in about an hour, on a normal laptop.</li>
+</ul>
+
+<div class="callout key"><div class="callout-title">Where to start</div>
+<ul>
+  <li><strong>New to machine learning?</strong> Start with the <a href="p1-machine-learning.html">Primer</a> (P1&#8211;P6), then go on to Chapter 1.</li>
+  <li><strong>Know the basics already?</strong> Start at <a href="01-big-picture.html">Chapter 1</a>. Links take you back to the Primer when you need it.</li>
+  <li><strong>Short on time?</strong> Read Chapters <a href="01-big-picture.html">1</a>, <a href="05-attention.html">5</a>, <a href="06-transformer.html">6</a>, <a href="11-inference.html">11</a> and <a href="12-kv-cache.html">12</a>. They cover how a model turns your prompt into an answer.</li>
+  <li><strong>Looking something up?</strong> <a href="16-life-of-a-request.html">Chapter 16</a> has a cheat sheet, a glossary and a self-test.</li>
 </ul>
 </div>
 
@@ -116,8 +134,49 @@
 </section>
 
 <section>
+<h2>Things you will build</h2>
+<p>Each chapter ends with a small, fun task, and most Parts end with a bigger project. They run on a normal laptop. Here are some of them:</p>
+<div class="gallery wide">
+  <a href="p3-derivatives-and-backprop.html#build-it"><img src="tasks/img/p3-1.png" alt="" loading="lazy"><span>Teach a tiny network to paint a photo<small>Primer 3</small></span></a>
+  <a href="p2-vectors-and-matrices.html#build-it"><img src="tasks/img/p2-doughnut.gif" alt="" loading="lazy"><span>Spin a doughnut with one matrix<small>Primer 2</small></span></a>
+  <a href="p6-before-transformers.html#build-it"><img src="tasks/img/p6-1.png" alt="" loading="lazy"><span>Invent new dinosaur names<small>Primer 6</small></span></a>
+  <a href="p6-before-transformers.html#project"><img src="tasks/img/part0-page.png" alt="" loading="lazy"><span>A web page that reads your handwriting<small>Big project, Part 0</small></span></a>
+  <a href="04-neural-net-toolkit.html#build-it"><img src="tasks/img/04-4.png" alt="" loading="lazy"><span>Draw a map of what words mean<small>Chapter 4</small></span></a>
+  <a href="05-attention.html#build-it"><img src="tasks/img/05-1.png" alt="" loading="lazy"><span>Catch the copying head in a real model<small>Chapter 5</small></span></a>
+  <a href="07-mixture-of-experts.html#build-it"><img src="tasks/img/07-1.png" alt="" loading="lazy"><span>Let four small painters share one picture<small>Chapter 7</small></span></a>
+  <a href="15-serving.html#project"><img src="tasks/img/part4-app.png" alt="" loading="lazy"><span>Your own private chat app<small>Big project, Part IV</small></span></a>
+  <a href="16-life-of-a-request.html#build-it"><img src="tasks/img/16-1.png" alt="" loading="lazy"><span>Print the receipt for one request<small>Chapter 16</small></span></a>
+</div>
+</section>
+
+<section>
 <h2>Contents</h2>
 <div id="home-toc"></div>
+</section>
+
+<section>
+<h2 id="notebooks">How to do the tasks</h2>
+<p>Every task is a <strong>notebook</strong>: a page where text and small pieces of code sit together. You run one piece at a time and see the result right below it.</p>
+<p>In each notebook some lines are missing. They look like <code>h = ...</code> with a hint next to them. Replace the three dots with your own code and run the cell. If you get stuck, open the solution on the chapter page.</p>
+
+<h3>On your own computer</h3>
+<p>You need Python 3.10 or newer. Type this once in a terminal:</p>
+<pre><code>python -m venv llm-book
+source llm-book/bin/activate        <span class="c"># on Windows: llm-book\Scripts\activate</span>
+pip install jupyterlab numpy matplotlib torch transformers
+jupyter lab</code></pre>
+<p>Your browser opens. Find the notebook you downloaded, open it, and run a cell with <kbd>Shift</kbd> + <kbd>Enter</kbd>. Next time you only need the second and the last line.</p>
+
+<h3>In the browser, with nothing to install</h3>
+<p>Open <a href="https://colab.research.google.com/">Google Colab</a>, choose “Upload”, and pick the notebook. It is free, but you need a Google account.</p>
+
+<h3>Good to know</h3>
+<ul>
+  <li>From Primer 5 on, many tasks use a small open language model. The first time, it downloads about 720 MB. After that it is on your computer.</li>
+  <li>Run the cells from top to bottom. If something is strange, choose “Restart kernel and run all cells” from the menu.</li>
+  <li>Break things on purpose. You cannot damage anything, and the ideas under “Play with it” are often the best part.</li>
+</ul>
+<p>Want something much bigger? The <a href="advanced-projects.html">advanced projects</a> take days, and most of them need a strong graphics card. You do not need them to understand the book.</p>
 </section>
 
 </main>
@@ -125,35 +184,46 @@
 <script>
 document.addEventListener("DOMContentLoaded", function () {
   var desc = {
-    "P1": "Learning from examples: data, model, loss and optimizer. Linear and logistic regression, gradient descent and the learning rate, batches and epochs, overfitting, regularization, and train/validation/test splits.",
-    "P2": "Vectors, dot products and matrix multiplication, matrices as functions on space, shape rules, angles and rotation matrices, orthogonal matrices, rank and low-rank factorization, and einsum.",
-    "P3": "Derivatives as sensitivity, partial derivatives and gradients, the chain rule, backpropagation through a computational graph, a tiny autograd engine, and a small MLP trained from scratch.",
-    "P4": "Distributions, conditional probability and the chain rule, expectation and variance, the normal distribution, logs and log-probabilities, entropy, cross-entropy and KL divergence.",
-    "P5": "NumPy arrays and broadcasting, PyTorch tensors, devices and autograd, the canonical training loop, getting a GPU, the Hugging Face Hub, and a first model with transformers.",
-    "P6": "N-gram models and perplexity, the sparsity wall, word vectors, RNNs and LSTMs, seq2seq and the birth of attention, and the road from 2017 to ChatGPT.",
-    "01": "An LLM is one function: tokens in, a probability distribution over the next token out. The generation loop, what parameters are, and the map of everything that follows.",
-    "02": "Tensors and matmul cost. FP32, BF16, FP16, FP8 and FP4 at the bit level. GPU anatomy, the memory hierarchy, HBM vs DDR, PCIe vs NVLink, and the roofline model.",
-    "03": "Byte-level BPE, vocabularies, special tokens and chat templates, the embedding lookup, what input and output tokens really are, and why models can't count letters.",
-    "04": "Vectors as meaning, linear layers as matmuls, nonlinearities, SwiGLU, softmax (and its numerical traps), normalization and residual connections.",
-    "05": "Queries, keys and values; the exact math with shapes; causal masks; multi-head attention; RoPE; GQA, MQA and MLA; sliding windows and the n-squared problem.",
-    "06": "The full decoder-only block, the residual stream, a shape trace and exact parameter count for Llama 3.1 8B, FLOPs per token, and what a safetensors file contains.",
-    "07": "Routers, top-k experts, shared experts, total vs active parameters, load balancing, expert parallelism, and why MoE behaves so differently at batch 1 vs batch 512.",
-    "08": "Trillions of tokens of data, cross-entropy, backpropagation, AdamW, mixed precision, 16 bytes per parameter, data/tensor/pipeline parallelism, 6ND and scaling laws.",
-    "09": "From document completer to assistant: SFT, RLHF, DPO, tool calling at the token level, distillation, and fine-tuning yourself with LoRA and QLoRA.",
-    "10": "Why thinking tokens add computation, how RL with verifiable rewards (GRPO) creates reasoning models, and what reasoning effort and thinking budgets actually control.",
-    "11": "Prefill vs decode, compute-bound vs memory-bound, TTFT and TPOT, the decode speed limit, VRAM budgets, CPU/RAM offload, multi-GPU inference, and why output costs more.",
-    "12": "What is cached and why, exact sizes per model, PagedAttention, prefix caching and API prompt caching, KV quantization, offload and eviction.",
-    "13": "Scales and zero points, group sizes, outliers, GPTQ, AWQ, FP8, MXFP4, NVFP4, GGUF K-quants, the dequantization kernel, and what fits in your GPU.",
-    "14": "Softmax and inverse-CDF sampling, temperature, top-k, top-p, min-p, penalties, beam search, determinism, constrained decoding and structured output.",
-    "15": "Continuous batching, chunked prefill, disaggregated serving, FlashAttention, CUDA graphs, speculative decoding, inference engines, and the economics of a token.",
-    "16": "One API request traced end to end through every system in this blog, then a formula cheat sheet, glossary, self-test and further reading."
+    "P1": "How a program can learn from examples instead of rules. You fit a line, walk downhill to better answers, and learn why a model can memorize instead of learn.",
+    "P2": "Lists and tables of numbers, and how to multiply them. This is almost all the math a language model does.",
+    "P3": "If you nudge a number a little, how much does the result change? This one question is how models learn.",
+    "P4": "How to work with chance, and how to measure surprise. This is where the training loss comes from.",
+    "P5": "The Python tools everyone uses, from arrays to running your first real model.",
+    "P6": "How computers predicted text before 2017, what went wrong, and why attention was invented.",
+    "01": "An LLM does one thing: it reads tokens and predicts the next one. This chapter gives you the map of the whole book.",
+    "02": "How computers store numbers, why GPUs are fast, and why moving data is often slower than doing the math.",
+    "03": "How text is cut into pieces called tokens, why that affects price, and why models find it hard to count letters.",
+    "04": "The small building blocks inside every model, and the problem each one solves.",
+    "05": "How tokens share information with each other. This is the key idea behind modern AI.",
+    "06": "All the parts put together: follow one token through a complete model, from input to prediction.",
+    "07": "How a model can be huge but use only a small part of itself for each token.",
+    "08": "How a model learns from trillions of tokens of text, and why that takes thousands of GPUs.",
+    "09": "How a raw text predictor becomes a helpful assistant, and how to fine-tune a model yourself.",
+    "10": "Why writing out the steps helps a model, how that skill is trained, and what “effort” settings do.",
+    "11": "What happens when a model writes an answer, what limits its speed, and how much memory you need.",
+    "12": "The saved notes that make writing fast. They also decide how many users fit on one GPU.",
+    "13": "How to shrink a model to a quarter of its size and lose very little quality.",
+    "14": "How the next word is picked. What temperature and top-p do, and when to change them.",
+    "15": "How one group of GPUs serves many users at once, and what a token really costs.",
+    "16": "One request, followed from start to finish through everything in this book. Plus a cheat sheet, a glossary and a self-test."
   };
+  var projects = {
+    "Part 0": ["p6-before-transformers.html", "A web page that reads your handwriting", "Train a network, put it in one HTML file, and send it to a friend."],
+    "Part I": ["04-neural-net-toolkit.html", "Beat zip with a language model", "Make a text smaller than zip can, and get it back exactly."],
+    "Part II": ["07-mixture-of-experts.html", "Run a real language model with your own code", "Write every step of the math yourself, and watch it tell a story."],
+    "Part III": ["10-reasoning.html", "Raise your own storyteller from zero", "Take a model from random numbers to stories about your words."],
+    "Part IV": ["15-serving.html", "Your own private chat app", "A chat page in your browser that never sends a word to the internet."]
+  };
+  function project(p) {
+    var x = projects[(p || "").split(" · ")[0]];
+    return x ? '<a class="proj" href="' + x[0] + '#project"><span class="num">BIG PROJECT</span><span class="t">' + x[1] + '</span><span class="d">' + x[2] + "</span></a>" : "";
+  }
   var host = document.getElementById("home-toc"), html = "", part = null;
   Blog.CHAPTERS.forEach(function (c) {
-    if (c.part !== part) { if (part !== null) html += "</div>"; html += '<div class="toc-part">' + c.part + '</div><div class="toc">'; part = c.part; }
+    if (c.part !== part) { if (part !== null) html += project(part) + "</div>"; html += '<div class="toc-part">' + c.part + '</div><div class="toc">'; part = c.part; }
     html += '<a href="' + c.file + '"><span class="num">' + c.n + '</span><span class="t">' + c.title + '</span><span class="d">' + (desc[c.n] || "") + "</span></a>";
   });
-  host.innerHTML = html + "</div>";
+  host.innerHTML = html + project(part) + "</div>";
 });
 </script>
 </body>
